@@ -3,5 +3,9 @@ obj/
 .vs/
 *.user
 *.suo
-_OldSource/
+Assets/*.png~
 *.zip
+_OldSource/
+MvSticky_worklog_*.md
+docs/_WorkHistory/
+docs/_Worker/2026-07-07_010332.md
