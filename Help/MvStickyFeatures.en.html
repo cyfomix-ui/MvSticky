@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>What MvSticky Can Do</title>
+  <style>
+    :root{color-scheme:dark;--bg:#101218;--panel:#181b24;--line:#3a4052;--fg:#f5f7fb;--muted:#b7bfd4;--accent:#8ee6c3;--accent2:#ffd86b;--blue:#9fd5ff;}
+    body{margin:0;background:radial-gradient(circle at top left,#21362f 0,#101218 35%,#0c0e14 100%);color:var(--fg);font-family:'Segoe UI',sans-serif;line-height:1.75;}
+    main{max-width:1100px;margin:0 auto;padding:32px 24px 56px;} h1{font-size:34px;margin:0 0 8px;color:var(--accent)} h2{margin-top:28px;color:var(--accent2);font-size:22px}
+    .lead{color:var(--muted);font-size:17px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:22px}.card{background:rgba(24,27,36,.92);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,.25)}
+    .card h3{margin:0 0 8px;color:var(--blue);font-size:18px}.card p{margin:0;color:#dce3f4}.note{background:#12251f;border:1px solid #2b715c;border-radius:14px;padding:16px;margin-top:20px;color:#d9fff1}code{background:#0b0d12;border:1px solid #303545;border-radius:6px;padding:2px 6px}
+  </style>
+</head>
+<body><main>
+  <h1>What MvSticky Can Do</h1>
+  <p class="lead">MvSticky is a tray-resident media sticky note app that lets you place text, images, video, audio, files, and inline WebView2 browser panels directly on your desktop.</p>
+  <section class="grid">
+    <article class="card"><h3>Text notes</h3><p>Create notes with titles and body text. Adjust note color, opacity, font, text color, and font size per note.</p></article>
+    <article class="card"><h3>Media attachments</h3><p>Attach images, video, audio, PDF, Markdown, and regular files by drag-and-drop or clipboard paste.</p></article>
+    <article class="card"><h3>Inline browser</h3><p>Display HTTP/HTTPS URLs inside notes using WebView2. Supports Home, Refresh, Back/Forward, Set displayed URL, Favorites, and auto-refresh.</p></article>
+    <article class="card"><h3>Media layout</h3><p>Save the split between text and media areas, per-media width/height, internal zoom, and pan position.</p></article>
+    <article class="card"><h3>Reminders</h3><p>Use one-time, daily, hourly-minute, and timer reminders with the default sound or a custom audio file.</p></article>
+    <article class="card"><h3>Search, palette, history</h3><p>Find notes via search, the tray note palette, and deleted-note history. Deleted notes can be previewed and restored.</p></article>
+    <article class="card"><h3>WebView2 extensions</h3><p>Install unpacked Chrome/Edge extension folders into WebView2. Install Help guides you through profiles and extension IDs.</p></article>
+    <article class="card"><h3>Japanese / English UI</h3><p>Japanese UI is used on Japanese Windows. Other display languages fall back to English.</p></article>
+  </section>
+  <div class="note">Most data is stored under <code>%APPDATA%\MvSticky</code>. Large media files may require significant copy space.</div>
+</main></body></html>

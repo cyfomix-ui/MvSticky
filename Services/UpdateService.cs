@@ -86,19 +86,19 @@ public sealed class UpdateService
     {
         if (string.IsNullOrWhiteSpace(info.AssetUrl))
         {
-            throw new InvalidOperationException("Release assetが見つかりません。GitHub Releaseに .exe または .zip を添付してください。");
+            throw new InvalidOperationException(UiText.T("Release assetが見つかりません。GitHub Releaseに .exe または .zip を添付してください。", "Release asset was not found. Attach a .exe or .zip to the GitHub Release."));
         }
 
         var currentExe = Environment.ProcessPath
                          ?? Process.GetCurrentProcess().MainModule?.FileName
-                         ?? throw new InvalidOperationException("現在の実行ファイルを取得できません。");
+                         ?? throw new InvalidOperationException(UiText.T("現在の実行ファイルを取得できません。", "Could not get the current executable path."));
 
         var updateDir = Path.Combine(Path.GetTempPath(), "MvStickyUpdate", DateTime.Now.ToString("yyyyMMdd_HHmmss"));
         Directory.CreateDirectory(updateDir);
 
         var downloadPath = Path.Combine(updateDir, string.IsNullOrWhiteSpace(info.AssetName) ? "MvStickyUpdate.bin" : info.AssetName);
 
-        progress?.Report("ダウンロード中...");
+        progress?.Report(UiText.T("ダウンロード中...", "Downloading..."));
         using (var response = await Http.GetAsync(info.AssetUrl, HttpCompletionOption.ResponseHeadersRead, cancellationToken))
         {
             response.EnsureSuccessStatusCode();
@@ -110,14 +110,14 @@ public sealed class UpdateService
         string newExePath;
         if (downloadPath.EndsWith(".zip", StringComparison.OrdinalIgnoreCase))
         {
-            progress?.Report("ZIPを展開中...");
+            progress?.Report(UiText.T("ZIPを展開中...", "Extracting ZIP..."));
             var extractDir = Path.Combine(updateDir, "extract");
             ZipFile.ExtractToDirectory(downloadPath, extractDir);
 
             newExePath = Directory
                 .EnumerateFiles(extractDir, "MvSticky.exe", SearchOption.AllDirectories)
                 .FirstOrDefault()
-                ?? throw new InvalidOperationException("ZIP内に MvSticky.exe が見つかりません。");
+                ?? throw new InvalidOperationException(UiText.T("ZIP内に MvSticky.exe が見つかりません。", "MvSticky.exe was not found inside the ZIP."));
         }
         else if (downloadPath.EndsWith(".exe", StringComparison.OrdinalIgnoreCase))
         {
@@ -125,15 +125,15 @@ public sealed class UpdateService
         }
         else
         {
-            throw new InvalidOperationException("対応していないRelease assetです。");
+            throw new InvalidOperationException(UiText.T("対応していないRelease assetです。", "Unsupported Release asset."));
         }
 
-        progress?.Report("更新スクリプトを作成中...");
+        progress?.Report(UiText.T("更新スクリプトを作成中...", "Creating update script..."));
         var scriptPath = Path.Combine(updateDir, "install_update.ps1");
         var script = BuildInstallScript(currentExe, newExePath);
         await File.WriteAllTextAsync(scriptPath, script, cancellationToken);
 
-        progress?.Report("更新を開始します...");
+        progress?.Report(UiText.T("更新を開始します...", "Starting update..."));
         Process.Start(new ProcessStartInfo
         {
             FileName = "powershell.exe",

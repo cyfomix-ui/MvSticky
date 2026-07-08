@@ -160,6 +160,7 @@ public sealed class AboutWindow : WpfWindow
         root.Children.Add(close);
 
         Content = root;
+        UiText.ApplyToWindow(this);
 
         Loaded += async (_, _) => await CheckUpdateAsync(silentWhenLatest: true);
     }
@@ -168,19 +169,19 @@ public sealed class AboutWindow : WpfWindow
     {
         try
         {
-            SetBusy(true, "GitHub Releaseを確認中...");
+            SetBusy(true, UiText.T("GitHub Releaseを確認中...", "Checking GitHub Release..."));
             _latest = await _updateService.CheckLatestAsync();
 
             if (_latest is null)
             {
-                _statusText.Text = "最新版情報を取得できませんでした。";
+                _statusText.Text = UiText.T("最新版情報を取得できませんでした。", "Could not get the latest version information.");
                 return;
             }
 
             if (_latest.IsNewer)
             {
                 _statusText.Text =
-                    $"最新版があります: v{_latest.LatestVersion}\n" +
+                    UiText.T($"最新版があります: v{_latest.LatestVersion}\n", $"A newer version is available: v{_latest.LatestVersion}\n") +
                     $"Release: {_latest.ReleaseName}\n" +
                     $"Asset: {_latest.AssetName}";
                 _installButton.IsEnabled = !string.IsNullOrWhiteSpace(_latest.AssetUrl);
@@ -188,14 +189,14 @@ public sealed class AboutWindow : WpfWindow
             else
             {
                 _statusText.Text = silentWhenLatest
-                    ? $"現在のバージョンは最新です。v{_updateService.CurrentVersion}"
-                    : $"最新版です。現在: v{_updateService.CurrentVersion} / GitHub: v{_latest.LatestVersion}";
+                    ? UiText.T($"現在のバージョンは最新です。v{_updateService.CurrentVersion}", $"You are on the latest version. v{_updateService.CurrentVersion}")
+                    : UiText.T($"最新版です。現在: v{_updateService.CurrentVersion} / GitHub: v{_latest.LatestVersion}", $"Latest version. Current: v{_updateService.CurrentVersion} / GitHub: v{_latest.LatestVersion}");
                 _installButton.IsEnabled = false;
             }
         }
         catch (Exception ex)
         {
-            _statusText.Text = "最新版確認に失敗しました。\n" + ex.Message;
+            _statusText.Text = UiText.T("最新版確認に失敗しました。\n", "Failed to check the latest version.\n") + ex.Message;
             _installButton.IsEnabled = false;
         }
         finally
@@ -212,7 +213,7 @@ public sealed class AboutWindow : WpfWindow
         }
 
         var result = WpfMessageBox.Show(
-            "最新版をダウンロードしてインストールします。\nMvStickyは一度終了してから自動で再起動します。\n\n続行しますか？",
+            UiText.T("最新版をダウンロードしてインストールします。\nMvStickyは一度終了してから自動で再起動します。\n\n続行しますか？", "Download and install the latest version.\nMvSticky will close once and restart automatically.\n\nContinue?"),
             "MvSticky Update",
             WpfMessageBoxButton.YesNo,
             WpfMessageBoxImage.Question);
@@ -224,14 +225,14 @@ public sealed class AboutWindow : WpfWindow
 
         try
         {
-            SetBusy(true, "更新準備中...");
+            SetBusy(true, UiText.T("更新準備中...", "Preparing update..."));
             var progress = new Progress<string>(message => _statusText.Text = message);
             await _updateService.DownloadAndInstallAsync(_latest, progress);
         }
         catch (Exception ex)
         {
             SetBusy(false);
-            WpfMessageBox.Show("更新に失敗しました。\n" + ex.Message, "MvSticky Update", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+            WpfMessageBox.Show(UiText.T("更新に失敗しました。\n", "Update failed.\n") + ex.Message, "MvSticky Update", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
         }
     }
 

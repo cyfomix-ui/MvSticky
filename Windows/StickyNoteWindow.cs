@@ -1,10 +1,12 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Diagnostics;
 using System.Globalization;
 using System.IO;
+using System.Media;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -12,6 +14,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Media.Effects;
 using System.Windows.Media.Imaging;
+using System.Windows.Threading;
 using WpfBrush = System.Windows.Media.Brush;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfButton = System.Windows.Controls.Button;
@@ -38,21 +41,91 @@ using WpfContextMenu = System.Windows.Controls.ContextMenu;
 using WpfClipboard = System.Windows.Clipboard;
 using WpfInteropWindowInteropHelper = System.Windows.Interop.WindowInteropHelper;
 using WinFormsColorDialog = System.Windows.Forms.ColorDialog;
+using WinFormsContextMenuStrip = System.Windows.Forms.ContextMenuStrip;
+using WinFormsToolStripMenuItem = System.Windows.Forms.ToolStripMenuItem;
+using WinFormsToolStripSeparator = System.Windows.Forms.ToolStripSeparator;
+using WinFormsToolStripItem = System.Windows.Forms.ToolStripItem;
+using WinFormsMouseButtons = System.Windows.Forms.MouseButtons;
+using WinFormsCursor = System.Windows.Forms.Cursor;
+using DrawingBitmap = System.Drawing.Bitmap;
+using DrawingFont = System.Drawing.Font;
+using DrawingFontStyle = System.Drawing.FontStyle;
+using DrawingSolidBrush = System.Drawing.SolidBrush;
+using DrawingPen = System.Drawing.Pen;
+using DrawingGraphics = System.Drawing.Graphics;
+using DrawingPoint = System.Drawing.Point;
 using WinFormsDialogResult = System.Windows.Forms.DialogResult;
 using DrawingColor = System.Drawing.Color;
 using WpfCanvas = System.Windows.Controls.Canvas;
+using Microsoft.Web.WebView2.Wpf;
 
 namespace MvSticky.Windows;
 
+public sealed class BrowserImageCopyRequestedEventArgs : EventArgs
+{
+    public BrowserImageCopyRequestedEventArgs(string imagePath, string sourceUrl, string title, double left, double top, double width, double height)
+    {
+        ImagePath = imagePath;
+        SourceUrl = sourceUrl;
+        Title = title;
+        Left = left;
+        Top = top;
+        Width = width;
+        Height = height;
+    }
+
+    public string ImagePath { get; }
+    public string SourceUrl { get; }
+    public string Title { get; }
+    public double Left { get; }
+    public double Top { get; }
+    public double Width { get; }
+    public double Height { get; }
+}
+
 public sealed class StickyNoteWindow : WpfWindow
 {
+    private static readonly string[] PresetNoteColors =
+    {
+        "#FFFFF6A8",
+        "#FFD8FFB8",
+        "#FFCDEBFF",
+        "#FFFFD1EA",
+        "#FFE7D5FF",
+        "#FFFFD8B8",
+        "#FFCFFFF1",
+        "#FFFFF1C6"
+    };
+
+    private static readonly string CustomColorsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "MvSticky",
+        "custom_note_colors.txt");
+    private static readonly string CustomFontColorsPath = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "MvSticky",
+        "custom_font_colors.txt");
+    private static readonly string BrowserThumbnailDir = Path.Combine(
+        Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+        "MvSticky",
+        "BrowserThumbnails");
+    private static readonly BrowserFavoritesStore BrowserFavorites = new();
+    private static readonly List<string> RecentCustomNoteColors = LoadRecentCustomNoteColors();
+    private static readonly List<string> RecentCustomFontColors = LoadRecentCustomFontColors();
+    private static readonly string[] FontColorCycle = { "#FF262219", "#FFFFFFFF", "#FF1B2A5B", "#FF8A1F1F", "#FF1F6B38", "#FFFFF3A3" };
     private readonly StickyNote _note;
     private readonly Border _root;
     private readonly TextBlock _timestampLabel;
+    private readonly TextBlock _alarmStatusLabel;
     private readonly UIElement _header;
+    private readonly TextBlock _titleViewer;
+    private readonly WpfTextBox _titleEditor;
+    private readonly WpfButton _alarmButton;
     private readonly ResizeGrip _resizeGrip;
     private readonly RowDefinition _textRow;
+    private readonly RowDefinition _splitterRow;
     private readonly RowDefinition _cardsRow;
+    private readonly GridSplitter _editPanelSplitter;
     private readonly WpfTextBox _editor;
     private readonly TextBlock _viewer;
     private readonly StackPanel _cardsPanel;
@@ -65,9 +138,35 @@ public sealed class StickyNoteWindow : WpfWindow
     private NoteBlock? _dragBlock;
     private bool _suppressInternalMediaDrop;
     private Guid? _inlinePreviewBlockId;
+    private bool _isAutoAdjustingSize;
+    private bool _isSelectedForResize;
+    private bool _editPanelSplitAdjusted;
+    private bool _isMediaHeightResizing;
+    private NoteBlock? _mediaHeightResizeBlock;
+    private Point _mediaHeightResizeStart;
+    private double _mediaHeightResizeStartHeight;
+    private bool _isMediaWidthResizing;
+    private NoteBlock? _mediaWidthResizeBlock;
+    private Point _mediaWidthResizeStart;
+    private double _mediaWidthResizeStartWidth;
+    private readonly DispatcherTimer _reminderTimer;
+    private readonly DispatcherTimer _browserRefreshTimer;
+    private readonly Dictionary<Guid, WebView2> _inlineBrowsers = new();
+    private readonly Dictionary<Guid, string> _inlineBrowserNavigatedUrls = new();
+    private readonly HashSet<Guid> _inlineBrowserNavigationStarting = new();
+    private readonly HashSet<Guid> _refreshingUrlBlocks = new();
+    private readonly List<WinFormsContextMenuStrip> _pendingMenuDispose = new();
+    private bool _winFormsMenuOpen;
+    private NoteBlock? _mediaPanBlock;
+    private FrameworkElement? _mediaPanElement;
+    private Point _mediaPanStart;
+    private double _mediaPanStartOffsetX;
+    private double _mediaPanStartOffsetY;
+    private MediaPlayer? _reminderMediaPlayer;
 
     public event EventHandler? NoteChanged;
     public event EventHandler? NoteDeleteRequested;
+    public event EventHandler<BrowserImageCopyRequestedEventArgs>? BrowserImageCopyRequested;
 
     private static readonly IntPtr HwndBottom = new IntPtr(1);
     private const uint SwpNoSize = 0x0001;
@@ -117,6 +216,17 @@ public sealed class StickyNoteWindow : WpfWindow
     public StickyNoteWindow(StickyNote note)
     {
         _note = note;
+        _reminderTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(15)
+        };
+        _reminderTimer.Tick += (_, _) => CheckReminder();
+
+        _browserRefreshTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(30)
+        };
+        _browserRefreshTimer.Tick += (_, _) => CheckBrowserRefreshes();
 
         Title = "MvSticky";
         Width = Math.Max(220, note.Width);
@@ -130,9 +240,10 @@ public sealed class StickyNoteWindow : WpfWindow
         Topmost = note.Topmost;
         WindowStyle = WpfWindowStyle.None;
         ResizeMode = note.IsEditMode ? WpfResizeMode.CanResizeWithGrip : WpfResizeMode.NoResize;
-        AllowsTransparency = false;
+        AllowsTransparency = true;
         Background = WpfBrushes.Transparent;
         AllowDrop = true;
+        PreviewKeyDown += OnWindowPreviewKeyDown;
 
         _root = new Border
         {
@@ -147,33 +258,102 @@ public sealed class StickyNoteWindow : WpfWindow
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var timestampGrid = new Grid
+        {
+            HorizontalAlignment = WpfHorizontalAlignment.Stretch
+        };
+        timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         _timestampLabel = new TextBlock
         {
             Margin = new Thickness(2, 0, 2, 2),
             TextWrapping = TextWrapping.NoWrap,
-            TextTrimming = TextTrimming.CharacterEllipsis
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = WpfVerticalAlignment.Center
         };
-        Grid.SetRow(_timestampLabel, 0);
-        grid.Children.Add(_timestampLabel);
+        _timestampLabel.MouseEnter += (_, _) => _timestampLabel.Tag = "hover";
+        _timestampLabel.MouseLeave += (_, _) => _timestampLabel.Tag = null;
+        _timestampLabel.PreviewMouseWheel += OnTimestampPreviewMouseWheel;
+        Grid.SetColumn(_timestampLabel, 0);
+        timestampGrid.Children.Add(_timestampLabel);
+
+        _alarmStatusLabel = new TextBlock
+        {
+            Margin = new Thickness(8, 0, 6, 2),
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            TextAlignment = TextAlignment.Right,
+            MaxWidth = 360,
+            Opacity = 0.95
+        };
+        _alarmStatusLabel.PreviewMouseWheel += OnTimestampPreviewMouseWheel;
+        Grid.SetColumn(_alarmStatusLabel, 2);
+        timestampGrid.Children.Add(_alarmStatusLabel);
+
+        _alarmButton = MakeHeaderButton("⏰", UiText.T("時刻指定アラーム", "Scheduled alarm"));
+        _alarmButton.Visibility = _note.IsEditMode ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _alarmButton.Click += (_, _) => OpenReminderSettings();
+        Grid.SetColumn(_alarmButton, 3);
+        timestampGrid.Children.Add(_alarmButton);
+
+        Grid.SetRow(timestampGrid, 0);
+        grid.Children.Add(timestampGrid);
+
+        var titleHost = new Grid();
+        _titleViewer = new TextBlock
+        {
+            Text = _note.TitleText,
+            TextWrapping = TextWrapping.Wrap,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(2, 2, 2, 4),
+            FontWeight = FontWeights.SemiBold
+        };
+        _titleEditor = new WpfTextBox
+        {
+            Text = _note.TitleText,
+            BorderThickness = new Thickness(1),
+            Margin = new Thickness(0, 2, 0, 4),
+            Padding = new Thickness(4),
+            Background = new SolidColorBrush(WpfColor.FromArgb(70, 255, 255, 255))
+        };
+        _titleEditor.TextChanged += (_, _) =>
+        {
+            if (_suppressChange) return;
+            _note.TitleText = _titleEditor.Text;
+            _titleViewer.Text = _titleEditor.Text;
+            MarkChanged();
+        };
+        titleHost.Children.Add(_titleViewer);
+        titleHost.Children.Add(_titleEditor);
+        Grid.SetRow(titleHost, 1);
+        grid.Children.Add(titleHost);
 
         _header = BuildHeader();
-        Grid.SetRow(_header, 1);
+        Grid.SetRow(_header, 2);
         grid.Children.Add(_header);
 
         var body = new Grid();
-        _textRow = new RowDefinition { Height = new GridLength(1, GridUnitType.Star) };
-        _cardsRow = new RowDefinition { Height = GridLength.Auto };
+        _textRow = new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 44 };
+        _splitterRow = new RowDefinition { Height = new GridLength(0) };
+        _cardsRow = new RowDefinition { Height = GridLength.Auto, MinHeight = 0 };
         body.RowDefinitions.Add(_textRow);
+        body.RowDefinitions.Add(_splitterRow);
         body.RowDefinitions.Add(_cardsRow);
 
         _viewer = new TextBlock
         {
             Text = _note.Text,
             TextWrapping = TextWrapping.Wrap,
-            Margin = new Thickness(2, 6, 2, 6)
+            Margin = new Thickness(2, 4, 2, 4)
         };
 
         _editor = new WpfTextBox
@@ -203,6 +383,30 @@ public sealed class StickyNoteWindow : WpfWindow
         Grid.SetRow(textHost, 0);
         body.Children.Add(textHost);
 
+        _editPanelSplitter = new GridSplitter
+        {
+            Height = 8,
+            HorizontalAlignment = WpfHorizontalAlignment.Stretch,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            ResizeDirection = GridResizeDirection.Rows,
+            ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+            ShowsPreview = true,
+            Cursor = Cursors.SizeNS,
+            Background = new SolidColorBrush(WpfColor.FromArgb(120, 80, 72, 120)),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(180, 255, 255, 255)),
+            BorderThickness = new Thickness(0, 1, 0, 1),
+            ToolTip = UiText.T("本文欄とメディア欄の境界を上下にドラッグして調整", "Drag up/down to resize the text and media areas")
+        };
+        _editPanelSplitter.DragStarted += (_, _) => _editPanelSplitAdjusted = true;
+        _editPanelSplitter.DragCompleted += (_, _) =>
+        {
+            _editPanelSplitAdjusted = true;
+            CaptureEditPanelSplitFromActuals();
+            MarkChanged();
+        };
+        Grid.SetRow(_editPanelSplitter, 1);
+        body.Children.Add(_editPanelSplitter);
+
         _cardsPanel = new StackPanel { Margin = new Thickness(0, 4, 0, 0) };
         _cardsScroller = new ScrollViewer
         {
@@ -210,10 +414,10 @@ public sealed class StickyNoteWindow : WpfWindow
             MaxHeight = 180,
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto
         };
-        Grid.SetRow(_cardsScroller, 1);
+        Grid.SetRow(_cardsScroller, 2);
         body.Children.Add(_cardsScroller);
 
-        Grid.SetRow(body, 2);
+        Grid.SetRow(body, 3);
         grid.Children.Add(body);
 
         _resizeGrip = new ResizeGrip
@@ -224,17 +428,19 @@ public sealed class StickyNoteWindow : WpfWindow
             Height = 16,
             Opacity = 0.55
         };
-        Grid.SetRow(_resizeGrip, 3);
+        Grid.SetRow(_resizeGrip, 4);
         grid.Children.Add(_resizeGrip);
 
         _root.Child = grid;
         Content = _root;
+        UiText.ApplyToWindow(this);
 
-        ContextMenu = BuildContextMenu();
+        ContextMenu = null;
 
         var pasteCommand = new RoutedCommand("PasteClipboardMedia", typeof(StickyNoteWindow));
         CommandBindings.Add(new CommandBinding(pasteCommand, (_, _) => PasteFromClipboard()));
         InputBindings.Add(new KeyBinding(pasteCommand, new KeyGesture(Key.V, ModifierKeys.Control)));
+        PreviewMouseWheel += OnStickyPreviewMouseWheel;
 
         MouseDoubleClick += (_, e) =>
         {
@@ -244,19 +450,34 @@ public sealed class StickyNoteWindow : WpfWindow
                 e.Handled = true;
             }
         };
+        MouseRightButtonUp += OnStickyRightButtonUp;
 
         PreviewMouseDown += OnWindowPreviewMouseDown;
         MouseLeftButtonDown += OnStickyMouseLeftButtonDown;
         MouseMove += OnStickyMouseMove;
         MouseLeftButtonUp += OnStickyMouseLeftButtonUp;
 
+        PreviewDrop += OnPreviewDrop;
+        PreviewDragOver += OnPreviewDragOver;
         Drop += OnDrop;
         DragOver += OnDragOver;
         LocationChanged += (_, _) => MarkChanged();
-        SizeChanged += (_, _) => MarkChanged();
+        SizeChanged += (_, _) =>
+        {
+            if (!_isAutoAdjustingSize && (_note.IsEditMode || _isSelectedForResize))
+            {
+                _note.IsUserSized = true;
+            }
+            MarkChanged();
+        };
         Closing += (_, _) => FlushToModel();
         Deactivated += (_, _) =>
         {
+            if (_winFormsMenuOpen)
+            {
+                return;
+            }
+
             if (_note.IsEditMode && ContextMenu?.IsOpen != true)
             {
                 FlushToModel();
@@ -264,12 +485,331 @@ public sealed class StickyNoteWindow : WpfWindow
             }
 
             StopInlinePreview();
+
+            if (!_note.IsEditMode && _isSelectedForResize)
+            {
+                _isSelectedForResize = false;
+                UpdateVisualMode();
+            }
         };
 
         ApplyNoteTextStyle();
         UpdateTimestampLabel();
+        UpdateAlarmStatusLabel();
         RenderCards();
         SetEditMode(_note.IsEditMode, focusEditor: false);
+        UpdateAlarmButtonVisual();
+        _reminderTimer.Start();
+        _browserRefreshTimer.Start();
+        Closed += (_, _) =>
+        {
+            _reminderTimer.Stop();
+            _browserRefreshTimer.Stop();
+            _reminderMediaPlayer?.Close();
+            _reminderMediaPlayer = null;
+            foreach (var browser in _inlineBrowsers.Values)
+            {
+                try { browser.Dispose(); } catch { }
+            }
+            _inlineBrowsers.Clear();
+            _inlineBrowserNavigatedUrls.Clear();
+            _inlineBrowserNavigationStarting.Clear();
+
+            foreach (var menu in _pendingMenuDispose.ToList())
+            {
+                try { menu.Dispose(); } catch { }
+            }
+            _pendingMenuDispose.Clear();
+        };
+    }
+
+    private void OpenReminderSettings()
+    {
+        var dialog = new ReminderSettingsWindow(_note)
+        {
+            Owner = this
+        };
+
+        var result = dialog.ShowDialog();
+        if (Equals(dialog.Tag, "Test"))
+        {
+            FlashPanel();
+            PlayReminderSound();
+            MarkChanged();
+            return;
+        }
+
+        if (result == true)
+        {
+            MarkChanged();
+            UpdateAlarmButtonVisual();
+        }
+    }
+
+    private void CheckReminder()
+    {
+        if (!_note.ReminderEnabled)
+        {
+            return;
+        }
+
+        var now = DateTime.Now;
+        UpdateAlarmStatusLabel();
+        var mode = string.IsNullOrWhiteSpace(_note.ReminderMode) ? "OneTime" : _note.ReminderMode;
+
+        if (string.Equals(mode, "Daily", StringComparison.OrdinalIgnoreCase))
+        {
+            CheckDailyReminder(now);
+            return;
+        }
+
+        if (string.Equals(mode, "HourlyMinute", StringComparison.OrdinalIgnoreCase))
+        {
+            CheckHourlyMinuteReminder(now);
+            return;
+        }
+
+        CheckOneTimeOrTimerReminder(now);
+    }
+
+    private void CheckDailyReminder(DateTime now)
+    {
+        if (!TimeSpan.TryParse(_note.ReminderDailyTime, CultureInfo.InvariantCulture, out var dailyTime))
+        {
+            return;
+        }
+
+        var todayAt = now.Date + dailyTime;
+        if (now < todayAt || now - todayAt > TimeSpan.FromMinutes(1))
+        {
+            return;
+        }
+
+        if (_note.ReminderLastFiredAt?.Date == now.Date)
+        {
+            return;
+        }
+
+        FireReminder(now);
+    }
+
+    private void CheckHourlyMinuteReminder(DateTime now)
+    {
+        var minute = Math.Clamp(_note.ReminderHourlyMinute, 0, 59);
+        if (now.Minute != minute)
+        {
+            return;
+        }
+
+        if (!TimeSpan.TryParse(_note.ReminderActiveStartTime, CultureInfo.InvariantCulture, out var start))
+        {
+            start = new TimeSpan(9, 0, 0);
+        }
+
+        if (!TimeSpan.TryParse(_note.ReminderActiveEndTime, CultureInfo.InvariantCulture, out var end))
+        {
+            end = new TimeSpan(18, 0, 0);
+        }
+
+        if (!IsTimeOfDayInsideRange(now.TimeOfDay, start, end))
+        {
+            return;
+        }
+
+        var last = _note.ReminderLastFiredAt;
+        if (last is not null &&
+            last.Value.Date == now.Date &&
+            last.Value.Hour == now.Hour &&
+            last.Value.Minute == now.Minute)
+        {
+            return;
+        }
+
+        FireReminder(now);
+    }
+
+    private void CheckOneTimeOrTimerReminder(DateTime now)
+    {
+        if (_note.ReminderAt is not DateTime reminderAt)
+        {
+            return;
+        }
+
+        if (now < reminderAt)
+        {
+            return;
+        }
+
+        if (_note.ReminderLastFiredAt is not null && _note.ReminderLastFiredAt >= reminderAt)
+        {
+            return;
+        }
+
+        FireReminder(now);
+        _note.ReminderEnabled = false;
+        UpdateAlarmStatusLabel();
+    }
+
+    private static bool IsTimeOfDayInsideRange(TimeSpan current, TimeSpan start, TimeSpan end)
+    {
+        if (start <= end)
+        {
+            return current >= start && current <= end;
+        }
+
+        // 例: 22:00 ～ 05:00 のように日跨ぎの時間帯。
+        return current >= start || current <= end;
+    }
+
+    private void FireReminder(DateTime firedAt)
+    {
+        _note.ReminderLastFiredAt = firedAt;
+        Show();
+        WindowState = WindowState.Normal;
+        Topmost = true;
+        Activate();
+        Topmost = _note.Topmost;
+        FlashPanel();
+        PlayReminderSound();
+        MarkChanged();
+        UpdateAlarmButtonVisual();
+        UpdateAlarmStatusLabel();
+    }
+
+    private void PlayReminderSound()
+    {
+        if (!_note.ReminderSoundEnabled)
+        {
+            return;
+        }
+
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(_note.ReminderSoundPath) && File.Exists(_note.ReminderSoundPath))
+            {
+                PlayReminderSoundFile(_note.ReminderSoundPath);
+                return;
+            }
+
+            SystemSounds.Exclamation.Play();
+        }
+        catch
+        {
+            try
+            {
+                SystemSounds.Beep.Play();
+            }
+            catch
+            {
+            }
+        }
+    }
+
+    private void PlayReminderSoundFile(string path)
+    {
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+
+        if (ext == ".wav")
+        {
+            using var player = new SoundPlayer(path);
+            player.Play();
+            return;
+        }
+
+        _reminderMediaPlayer?.Close();
+        _reminderMediaPlayer = new MediaPlayer();
+        _reminderMediaPlayer.MediaEnded += (_, _) =>
+        {
+            _reminderMediaPlayer?.Close();
+            _reminderMediaPlayer = null;
+        };
+        _reminderMediaPlayer.MediaFailed += (_, _) =>
+        {
+            _reminderMediaPlayer?.Close();
+            _reminderMediaPlayer = null;
+            try
+            {
+                SystemSounds.Beep.Play();
+            }
+            catch
+            {
+            }
+        };
+
+        _reminderMediaPlayer.Volume = 1.0;
+        _reminderMediaPlayer.Open(new Uri(path, UriKind.Absolute));
+        _reminderMediaPlayer.Play();
+    }
+
+    private void UpdateAlarmButtonVisual()
+    {
+        if (_alarmButton is null)
+        {
+            return;
+        }
+
+        _alarmButton.Content = _note.ReminderEnabled ? "⏰*" : "⏰";
+        _alarmButton.ToolTip = _note.ReminderEnabled ? UiText.T("時刻指定アラーム: 有効", "Scheduled alarm: enabled") : UiText.T("時刻指定アラーム", "Scheduled alarm");
+    }
+
+    public string GetPlainSummary(int maxChars = 160)
+    {
+        var title = string.IsNullOrWhiteSpace(_note.TitleText) ? UiText.T("(タイトルなし)", "(No title)") : _note.TitleText.Trim();
+        var body = (_note.Text ?? string.Empty).Replace("\r\n", " ").Replace("\n", " ").Trim();
+        var media = _note.Blocks.Count > 0 ? " / " + UiText.AttachmentCount(_note.Blocks.Count) : string.Empty;
+        var text = string.IsNullOrWhiteSpace(body) ? title + media : title + " - " + body + media;
+        return text.Length > maxChars ? text[..maxChars] + "..." : text;
+    }
+
+    public void FlashPaletteHighlight(int flashes = 3)
+    {
+        Show();
+        WindowState = WindowState.Normal;
+
+        var remaining = Math.Max(1, flashes) * 2;
+        var timer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(160)
+        };
+
+        timer.Tick += (_, _) =>
+        {
+            var on = remaining % 2 == 0;
+            SetPaletteHighlight(on);
+            remaining--;
+
+            if (remaining <= 0)
+            {
+                timer.Stop();
+                SetPaletteHighlight(false);
+            }
+        };
+
+        timer.Start();
+    }
+
+    public void SetPaletteHighlight(bool highlighted)
+    {
+        if (highlighted)
+        {
+            Show();
+            var previousTopmost = Topmost;
+            Topmost = true;
+            Activate();
+            Topmost = previousTopmost || _note.Topmost;
+            _root.BorderThickness = new Thickness(3);
+            _root.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(235, 255, 156, 32));
+            _root.Effect = new DropShadowEffect
+            {
+                BlurRadius = 18,
+                ShadowDepth = 0,
+                Opacity = 0.65,
+                Color = WpfColor.FromRgb(255, 156, 32)
+            };
+            return;
+        }
+
+        UpdateVisualMode();
     }
 
     public void PlaceBehindNormalWindows()
@@ -293,8 +833,750 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
+    private bool IsMouseInsideTitleArea(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (ReferenceEquals(source, _titleViewer) || ReferenceEquals(source, _titleEditor))
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
+    private bool IsMouseInsideBodyArea(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (ReferenceEquals(source, _viewer) || ReferenceEquals(source, _editor))
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
+    private bool IsMouseInsideCardArea(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is Border border && border.Tag is Guid)
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
+    private bool IsMouseInsideTimestampArea(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (ReferenceEquals(source, _timestampLabel) || ReferenceEquals(source, _alarmStatusLabel))
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
+    private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.F5)
+        {
+            return;
+        }
+
+        RefreshInlineBrowserOrSelectedUrl();
+        e.Handled = true;
+    }
+
+    private static string NormalizeBrowserUrl(string source)
+    {
+        var text = (source ?? string.Empty).Trim();
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            return string.Empty;
+        }
+
+        text = text.Replace("（元ファイルなし）", string.Empty, StringComparison.OrdinalIgnoreCase)
+                   .Replace("(元ファイルなし)", string.Empty, StringComparison.OrdinalIgnoreCase)
+                   .Trim();
+
+        if (text.StartsWith("www.", StringComparison.OrdinalIgnoreCase))
+        {
+            text = "https://" + text;
+        }
+
+        if (Uri.TryCreate(text, UriKind.Absolute, out var uri) &&
+            (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals(Uri.UriSchemeFile, StringComparison.OrdinalIgnoreCase)))
+        {
+            return uri.AbsoluteUri;
+        }
+
+        return string.Empty;
+    }
+
+    private static bool IsHeavyInlineBrowserUrl(string source)
+    {
+        // v0.2.66: X/Twitter を含む特定ドメインの付箋内ブラウザ抑止は廃止。
+        // WebView2プロセス増加対策は Navigate 重複抑制/自動サムネイル停止側で維持する。
+        return false;
+    }
+
+    private void StopInlineBrowserForBlock(Guid blockId)
+    {
+        if (_inlinePreviewBlockId == blockId)
+        {
+            _inlinePreviewBlockId = null;
+        }
+
+        if (_inlineBrowsers.TryGetValue(blockId, out var browser))
+        {
+            try
+            {
+                DetachElementFromParent(browser);
+            }
+            catch
+            {
+            }
+
+            try
+            {
+                browser.Dispose();
+            }
+            catch
+            {
+            }
+
+            _inlineBrowsers.Remove(blockId);
+        }
+
+        _inlineBrowserNavigatedUrls.Remove(blockId);
+        _inlineBrowserNavigationStarting.Remove(blockId);
+    }
+
+    private static void DetachElementFromParent(UIElement element)
+    {
+        try
+        {
+            if (VisualTreeHelper.GetParent(element) is Panel panel)
+            {
+                panel.Children.Remove(element);
+                return;
+            }
+
+            if (LogicalTreeHelper.GetParent(element) is Panel logicalPanel)
+            {
+                logicalPanel.Children.Remove(element);
+                return;
+            }
+
+            if (LogicalTreeHelper.GetParent(element) is ContentControl contentControl &&
+                ReferenceEquals(contentControl.Content, element))
+            {
+                contentControl.Content = null;
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private async Task NavigateInlineBrowserAsync(WebView2 browser, NoteBlock block, bool force = false)
+    {
+        if (IsHeavyInlineBrowserUrl(block.Source))
+        {
+            StopInlineBrowserForBlock(block.Id);
+            return;
+        }
+
+        var url = NormalizeBrowserUrl(block.Source);
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            return;
+        }
+
+        if (!force &&
+            _inlineBrowserNavigatedUrls.TryGetValue(block.Id, out var currentUrl) &&
+            string.Equals(currentUrl, url, StringComparison.OrdinalIgnoreCase))
+        {
+            // 同じURLへ毎回NavigateするとWebView2側のプロセス/ロードが増えやすいので抑制。
+            return;
+        }
+
+        if (!force && _inlineBrowserNavigationStarting.Contains(block.Id))
+        {
+            return;
+        }
+
+        _inlineBrowserNavigationStarting.Add(block.Id);
+
+        try
+        {
+            await browser.EnsureCoreWebView2Async(await WebView2EnvironmentService.GetEnvironmentAsync());
+            var core = browser.CoreWebView2;
+            if (core == null)
+            {
+                return;
+            }
+
+            var browserExtensionInstalledNow = await BrowserExtensionRuntimeService.EnsureSavedExtensionsInstalledAsync(core.Profile);
+            TryForceWebViewLightMode(browser);
+            try
+            {
+                browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
+            }
+            catch
+            {
+            }
+
+            var alreadyAtUrl = false;
+            try
+            {
+                alreadyAtUrl = string.Equals(core.Source, url, StringComparison.OrdinalIgnoreCase);
+            }
+            catch
+            {
+            }
+
+            if (force || !alreadyAtUrl)
+            {
+                core.Navigate(url);
+            }
+            else if (browserExtensionInstalledNow > 0)
+            {
+                core.Reload();
+            }
+
+            _inlineBrowserNavigatedUrls[block.Id] = url;
+            block.BrowserLastRefreshAt = DateTime.Now;
+            MarkChanged();
+        }
+        catch
+        {
+        }
+        finally
+        {
+            _inlineBrowserNavigationStarting.Remove(block.Id);
+        }
+    }
+
+    private static void TryForceWebViewLightMode(WebView2 browser)
+    {
+        try
+        {
+            browser.CoreWebView2.Profile.PreferredColorScheme =
+                Microsoft.Web.WebView2.Core.CoreWebView2PreferredColorScheme.Light;
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _ = browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("""
+                try {
+                    document.documentElement.style.colorScheme = 'light';
+                    const meta = document.createElement('meta');
+                    meta.name = 'color-scheme';
+                    meta.content = 'light';
+                    document.head && document.head.appendChild(meta);
+                } catch(e) {}
+                """);
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshInlineBrowserOrSelectedUrl()
+    {
+        if (_inlinePreviewBlockId is Guid id && _inlineBrowsers.TryGetValue(id, out var browser))
+        {
+            try
+            {
+                browser.Reload();
+            }
+            catch
+            {
+            }
+
+            if (_note.Blocks.FirstOrDefault(x => x.Id == id) is NoteBlock block)
+            {
+                block.BrowserLastRefreshAt = DateTime.Now;
+                MarkChanged();
+            }
+
+            return;
+        }
+
+        var targetUrl = GetPrimaryFillMediaBlock() is NoteBlock fillUrl && fillUrl.Type == NoteBlockType.Url
+            ? fillUrl
+            : _note.Blocks.FirstOrDefault(x => x.Type == NoteBlockType.Url);
+
+        if (targetUrl is not null)
+        {
+            // サムネイル表示中のF5は、現在のメディア枠サイズで撮り直して枠いっぱいに戻す。
+            _ = RefreshUrlThumbnailAsync(targetUrl, force: true, fitCurrentFrame: true);
+        }
+    }
+
+    private void AttachMediaViewportHandlers(FrameworkElement element, NoteBlock block, bool isBrowser)
+    {
+        element.Focusable = true;
+
+        if (isBrowser)
+        {
+            // WebView2の通常クリック/スクロール/入力を奪わない。
+            // ブラウザ内ズームだけ Ctrl+ホイール で処理する。
+            element.PreviewMouseWheel += (_, e) =>
+            {
+                if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+                {
+                    AdjustBrowserZoom(block, element as WebView2, e.Delta);
+                    e.Handled = true;
+                }
+            };
+
+            // マウスの戻る/進むボタンをWebView2の履歴移動へ割り当てる。
+            // WebView2の内部HWND側で拾われる環境もあるが、WPF側へ上がってきた場合も確実に処理する。
+            element.PreviewMouseDown += (_, e) =>
+            {
+                if (e.ChangedButton == MouseButton.XButton1)
+                {
+                    TryGoBackInlineBrowser(element as WebView2);
+                    e.Handled = true;
+                }
+                else if (e.ChangedButton == MouseButton.XButton2)
+                {
+                    TryGoForwardInlineBrowser(element as WebView2);
+                    e.Handled = true;
+                }
+            };
+
+            return;
+        }
+
+        element.PreviewMouseWheel += (_, e) =>
+        {
+            AdjustMediaZoom(block, element, e.Delta);
+            e.Handled = true;
+        };
+
+        element.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ClickCount >= 2)
+            {
+                OpenBlockWithDefaultApp(block);
+                e.Handled = true;
+                return;
+            }
+
+            _mediaPanBlock = block;
+            _mediaPanElement = element;
+            _mediaPanStart = e.GetPosition(this);
+            _mediaPanStartOffsetX = block.MediaOffsetX;
+            _mediaPanStartOffsetY = block.MediaOffsetY;
+            element.CaptureMouse();
+            element.Focus();
+            e.Handled = true;
+        };
+
+        element.PreviewMouseMove += (_, e) =>
+        {
+            if (_mediaPanBlock != block || _mediaPanElement != element || e.LeftButton != MouseButtonState.Pressed)
+            {
+                return;
+            }
+
+            var p = e.GetPosition(this);
+            var dx = p.X - _mediaPanStart.X;
+            var dy = p.Y - _mediaPanStart.Y;
+
+            block.MediaOffsetX = Math.Clamp(_mediaPanStartOffsetX + dx, -4000, 4000);
+            block.MediaOffsetY = Math.Clamp(_mediaPanStartOffsetY + dy, -4000, 4000);
+            ApplyMediaViewportTransform(element, block);
+            MarkChanged();
+
+            e.Handled = true;
+        };
+
+        element.PreviewMouseLeftButtonUp += (_, e) =>
+        {
+            if (_mediaPanBlock == block)
+            {
+                element.ReleaseMouseCapture();
+                _mediaPanBlock = null;
+                _mediaPanElement = null;
+                    MarkChanged();
+                e.Handled = true;
+            }
+        };
+
+        element.LostMouseCapture += (_, _) =>
+        {
+            if (_mediaPanBlock == block)
+            {
+                _mediaPanBlock = null;
+                _mediaPanElement = null;
+                }
+        };
+    }
+
+    private void AdjustMediaZoom(NoteBlock block, FrameworkElement element, int wheelDelta)
+    {
+        var current = block.MediaZoom is >= 0.25 and <= 6.0 ? block.MediaZoom : 1.0;
+        var factor = wheelDelta > 0 ? 1.10 : 1.0 / 1.10;
+        block.MediaZoom = Math.Clamp(current * factor, 0.25, 6.0);
+        ApplyMediaViewportTransform(element, block);
+        MarkChanged();
+    }
+
+    private void AdjustBrowserZoom(NoteBlock block, WebView2? browser, int wheelDelta)
+    {
+        var current = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
+        var factor = wheelDelta > 0 ? 1.10 : 1.0 / 1.10;
+        block.MediaZoom = Math.Clamp(current * factor, 0.25, 5.0);
+
+        if (browser is not null)
+        {
+            try
+            {
+                browser.ZoomFactor = block.MediaZoom;
+            }
+            catch
+            {
+            }
+        }
+
+        MarkChanged();
+    }
+
+    private static bool TryGoBackInlineBrowser(WebView2? browser)
+    {
+        if (browser?.CoreWebView2 is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!browser.CoreWebView2.CanGoBack)
+            {
+                return false;
+            }
+
+            browser.CoreWebView2.GoBack();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static bool TryGoForwardInlineBrowser(WebView2? browser)
+    {
+        if (browser?.CoreWebView2 is null)
+        {
+            return false;
+        }
+
+        try
+        {
+            if (!browser.CoreWebView2.CanGoForward)
+            {
+                return false;
+            }
+
+            browser.CoreWebView2.GoForward();
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool TryHandleInlineBrowserMouseHistory(MouseButton changedButton, DependencyObject? source)
+    {
+        if (changedButton != MouseButton.XButton1 && changedButton != MouseButton.XButton2)
+        {
+            return false;
+        }
+
+        if (_inlinePreviewBlockId is not Guid blockId || !_inlineBrowsers.TryGetValue(blockId, out var browser))
+        {
+            return false;
+        }
+
+        if (!IsMouseInsideInlineCard(source))
+        {
+            return false;
+        }
+
+        return changedButton == MouseButton.XButton1
+            ? TryGoBackInlineBrowser(browser)
+            : TryGoForwardInlineBrowser(browser);
+    }
+
+    private static void ApplyMediaViewportTransform(FrameworkElement element, NoteBlock block)
+    {
+        var zoom = block.MediaZoom is >= 0.25 and <= 6.0 ? block.MediaZoom : 1.0;
+        var group = new TransformGroup();
+        group.Children.Add(new ScaleTransform(zoom, zoom));
+        group.Children.Add(new TranslateTransform(block.MediaOffsetX, block.MediaOffsetY));
+        element.RenderTransformOrigin = new Point(0.5, 0.5);
+        element.RenderTransform = group;
+    }
+
+    private static void ResetMediaViewport(NoteBlock block)
+    {
+        block.MediaZoom = 1.0;
+        block.MediaOffsetX = 0;
+        block.MediaOffsetY = 0;
+    }
+
+    private static void TryScrollInlineBrowser(WebView2 browser, double dx, double dy)
+    {
+        try
+        {
+            var script = FormattableString.Invariant($"window.scrollBy({dx:0.##}, {dy:0.##});");
+            _ = browser.ExecuteScriptAsync(script);
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnInlineBrowserPreviewKeyDown(object sender, KeyEventArgs e)
+    {
+        if (e.Key != Key.F5)
+        {
+            return;
+        }
+
+        if (sender is WebView2 browser)
+        {
+            try
+            {
+                browser.Reload();
+            }
+            catch
+            {
+            }
+
+            var block = _inlineBrowsers.FirstOrDefault(x => ReferenceEquals(x.Value, browser)).Key;
+            if (block != Guid.Empty && _note.Blocks.FirstOrDefault(x => x.Id == block) is NoteBlock noteBlock)
+            {
+                noteBlock.BrowserLastRefreshAt = DateTime.Now;
+                _ = RefreshUrlThumbnailAsync(noteBlock, force: true);
+                MarkChanged();
+            }
+        }
+
+        e.Handled = true;
+    }
+
+
+    private void OnStickyPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
+        {
+            CycleNoteColor(e.Delta);
+            e.Handled = true;
+            return;
+        }
+
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control)
+        {
+            return;
+        }
+
+        var source = e.OriginalSource as DependencyObject;
+        if (IsMouseInsideTimestampArea(source))
+        {
+            HandleTimestampWheel(e);
+            return;
+        }
+
+        if (IsMouseInsideTitleArea(source))
+        {
+            HandleTitleWheel(e);
+            return;
+        }
+
+        if (IsMouseInsideCardArea(source))
+        {
+            HandleCardWheel(e);
+            return;
+        }
+
+        HandleBodyWheel(e);
+    }
+
+    private void HandleBodyWheel(MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            var current = Array.IndexOf(FontColorCycle, GetBodyFontColor());
+            var next = current < 0 ? 0 : (current + (e.Delta > 0 ? 1 : FontColorCycle.Length - 1)) % FontColorCycle.Length;
+            _note.FontColor = FontColorCycle[next];
+            ApplyNoteTextStyle();
+            RenderCards();
+            MarkChanged();
+            e.Handled = true;
+            return;
+        }
+
+        _note.FontSize = Math.Clamp(GetBodyFontSize() + (e.Delta > 0 ? 1.0 : -1.0), 8, 72);
+        ApplyNoteTextStyle();
+        RenderCards();
+        MarkChanged();
+        e.Handled = true;
+    }
+
+    private void HandleTitleWheel(MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            var current = Array.FindIndex(FontColorCycle, x => string.Equals(x, GetTitleFontColor(), StringComparison.OrdinalIgnoreCase));
+            var next = current < 0 ? 0 : (current + (e.Delta > 0 ? 1 : FontColorCycle.Length - 1)) % FontColorCycle.Length;
+            _note.TitleFontColor = FontColorCycle[next];
+            ApplyNoteTextStyle();
+            MarkChanged();
+            e.Handled = true;
+            return;
+        }
+
+        _note.TitleFontSize = Math.Clamp(GetTitleFontSize() + (e.Delta > 0 ? 1.0 : -1.0), 8, 86);
+        ApplyNoteTextStyle();
+        MarkChanged();
+        e.Handled = true;
+    }
+
+    private void HandleCardWheel(MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            var current = Array.FindIndex(FontColorCycle, x => string.Equals(x, GetCardFontColor(), StringComparison.OrdinalIgnoreCase));
+            var next = current < 0 ? 0 : (current + (e.Delta > 0 ? 1 : FontColorCycle.Length - 1)) % FontColorCycle.Length;
+            _note.CardFontColor = FontColorCycle[next];
+            RenderCards();
+            MarkChanged();
+            e.Handled = true;
+            return;
+        }
+
+        _note.CardFontSize = Math.Clamp(GetCardFontSize() + (e.Delta > 0 ? 1.0 : -1.0), 8, 56);
+        RenderCards();
+        MarkChanged();
+        e.Handled = true;
+    }
+
+    private void HandleTimestampWheel(MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            CycleTimestampColor(e.Delta);
+            e.Handled = true;
+            return;
+        }
+
+        var current = _note.TimestampFontSize is >= 7 and <= 36 ? _note.TimestampFontSize : (_note.IsEditMode ? 13 : 9);
+        _note.TimestampFontSize = Math.Clamp(current + (e.Delta > 0 ? 1.0 : -1.0), 7, 36);
+        UpdateTimestampLabel();
+        MarkChanged();
+        e.Handled = true;
+    }
+
+    private void OnTimestampPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control)
+        {
+            return;
+        }
+
+        HandleTimestampWheel(e);
+    }
+
+    private void CycleTimestampColor(int wheelDelta)
+    {
+        var currentColor = GetTimestampFontColor();
+        var current = Array.FindIndex(FontColorCycle, x => string.Equals(x, currentColor, StringComparison.OrdinalIgnoreCase));
+        var next = current < 0
+            ? 0
+            : (current + (wheelDelta > 0 ? 1 : FontColorCycle.Length - 1)) % FontColorCycle.Length;
+
+        _note.TimestampFontColor = FontColorCycle[next];
+        UpdateTimestampLabel();
+        MarkChanged();
+    }
+
+    private void CycleNoteColor(int wheelDelta)
+    {
+        var colors = RecentCustomNoteColors
+            .Concat(PresetNoteColors)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (colors.Count == 0)
+        {
+            return;
+        }
+
+        var current = colors.FindIndex(x => string.Equals(x, _note.Color, StringComparison.OrdinalIgnoreCase));
+        var next = current < 0
+            ? 0
+            : (current + (wheelDelta > 0 ? 1 : colors.Count - 1)) % colors.Count;
+
+        _note.Color = colors[next];
+        UpdateVisualMode();
+        MarkChanged();
+    }
+
+    private async void FlashPanel()
+    {
+        var oldOpacity = _root.Opacity;
+        for (var i = 0; i < 10; i++)
+        {
+            _root.Opacity = i % 2 == 0 ? 0.25 : oldOpacity;
+            await System.Threading.Tasks.Task.Delay(500);
+        }
+        _root.Opacity = oldOpacity;
+    }
+
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        if ((e.ChangedButton == MouseButton.XButton1 || e.ChangedButton == MouseButton.XButton2) &&
+            TryHandleInlineBrowserMouseHistory(e.ChangedButton, e.OriginalSource as DependencyObject))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        if (e.ChangedButton == MouseButton.Left && !_note.IsEditMode && !_isSelectedForResize)
+        {
+            _isSelectedForResize = true;
+            UpdateVisualMode();
+        }
+
         if (_inlinePreviewBlockId is null)
         {
             return;
@@ -330,11 +1612,17 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
-        _inlinePreviewBlockId = null;
+        var blockId = _inlinePreviewBlockId.Value;
+
+        // WebView2 は通常のWPF要素ではなく内部HWNDを持つため、
+        // インライン表示を閉じるだけで RenderCards() へ進むと、
+        // 付箋外クリック/Deactivate直後に白いWebView2描画面だけが残ることがあります。
+        // 表示モードへ戻す前に、対象URLのWebView2を明示的にDetach/Disposeします。
+        StopInlineBrowserForBlock(blockId);
 
         if (defer)
         {
-            Dispatcher.BeginInvoke(new Action(RenderCards));
+            _ = Dispatcher.BeginInvoke(new Action(RenderCards));
         }
         else
         {
@@ -342,9 +1630,29 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
+    private static bool IsTextInputElement(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is WpfTextBox)
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
     private void OnStickyMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
     {
-        if (_note.IsEditMode || e.ChangedButton != MouseButton.Left)
+        if (e.ChangedButton != MouseButton.Left)
+        {
+            return;
+        }
+
+        if (_note.IsEditMode && IsTextInputElement(e.OriginalSource as DependencyObject))
         {
             return;
         }
@@ -356,7 +1664,7 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void OnStickyMouseMove(object sender, MouseEventArgs e)
     {
-        if (_note.IsEditMode || !_dragCandidate || e.LeftButton != MouseButtonState.Pressed)
+        if (!_dragCandidate || e.LeftButton != MouseButtonState.Pressed)
         {
             return;
         }
@@ -408,8 +1716,15 @@ public sealed class StickyNoteWindow : WpfWindow
         Grid.SetColumn(_modeLabel, 0);
         grid.Children.Add(_modeLabel);
 
-        var editButton = MakeHeaderButton("✎", "編集/閲覧を切り替えます");
-        editButton.Click += (_, _) => SetEditMode(!_note.IsEditMode);
+        var editButton = MakeHeaderButton("✎", UiText.T("編集/閲覧を切り替えます", "Toggle edit/view mode"));
+        editButton.Click += (_, _) =>
+        {
+            if (_note.IsEditMode)
+            {
+                FlushToModel();
+            }
+            SetEditMode(!_note.IsEditMode);
+        };
         Grid.SetColumn(editButton, 1);
         grid.Children.Add(editButton);
 
@@ -439,19 +1754,930 @@ public sealed class StickyNoteWindow : WpfWindow
         };
     }
 
+    private void RefreshContextMenu()
+    {
+        // WinForms ContextMenuStripを右クリック時に動的生成するため、事前再構築は不要。
+        ContextMenu = null;
+    }
+
+    private void OnStickyRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.Handled)
+        {
+            return;
+        }
+
+        ShowNoteContextMenuWinForms();
+        e.Handled = true;
+    }
+
+    private void ShowNoteContextMenuWinForms()
+    {
+        var menu = CreateDarkWinFormsMenu();
+
+        menu.Items.Add(CreateWinFormsMenuItem("全文コピー", () =>
+        {
+            var text = string.Join(Environment.NewLine, new[]
+            {
+                _note.TitleText,
+                _note.Text,
+                string.Join(Environment.NewLine, _note.Blocks.Select(GetPreferredDisplaySource))
+            }.Where(x => !string.IsNullOrWhiteSpace(x)));
+            WpfClipboard.SetText(text);
+        }));
+
+        menu.Items.Add(CreateWinFormsMenuItem("選択をコピー", () =>
+        {
+            var selected = _editor.IsVisible ? _editor.SelectedText : string.Empty;
+            if (string.IsNullOrEmpty(selected) && _titleEditor.IsVisible)
+            {
+                selected = _titleEditor.SelectedText;
+            }
+            if (!string.IsNullOrEmpty(selected))
+            {
+                WpfClipboard.SetText(selected);
+            }
+        }));
+
+        menu.Items.Add(CreateWinFormsMenuItem("貼付け", PasteFromClipboard));
+
+        var topmost = CreateWinFormsMenuItem("常に前面", () =>
+        {
+            _note.Topmost = !_note.Topmost;
+            Topmost = _note.Topmost;
+            MarkChanged();
+        });
+        topmost.Checked = _note.Topmost;
+        menu.Items.Add(topmost);
+
+        menu.Items.Add(CreateWinFormsMenuItem("この付箋を非表示", Hide));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem("添付元を開く", OpenAllExistingSources));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+
+        var colors = new WinFormsToolStripMenuItem(UiText.T("付箋の色", "Note color"));
+        BuildWinFormsNoteColorMenu(colors);
+        menu.Items.Add(colors);
+
+        var fontMenu = new WinFormsToolStripMenuItem(UiText.T("フォント", "Font"));
+        BuildWinFormsFontMenu(fontMenu);
+        menu.Items.Add(fontMenu);
+
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem("この付箋を削除", () => NoteDeleteRequested?.Invoke(this, EventArgs.Empty)));
+
+        ShowDarkWinFormsMenu(menu);
+    }
+
+    private void BuildWinFormsNoteColorMenu(WinFormsToolStripMenuItem parent)
+    {
+        for (var i = 0; i < RecentCustomNoteColors.Count; i++)
+        {
+            var index = i;
+            var color = RecentCustomNoteColors[i];
+            var item = CreateWinFormsMenuItem("追加色 " + (i + 1) + "  " + color, () =>
+            {
+                _note.Color = color;
+                UpdateVisualMode();
+                MarkChanged();
+            });
+            item.Image = CreateWinFormsColorSwatch(color);
+            item.MouseUp += (_, e) =>
+            {
+                if (e.Button == WinFormsMouseButtons.Right)
+                {
+                    ReplaceCustomColorSlot(index);
+                }
+            };
+            parent.DropDownItems.Add(item);
+        }
+
+        if (RecentCustomNoteColors.Count > 0)
+        {
+            parent.DropDownItems.Add(new WinFormsToolStripSeparator());
+        }
+
+        AddWinFormsNoteColorItem(parent, "パステル黄色", "#FFFFF6A8");
+        AddWinFormsNoteColorItem(parent, "パステルグリーン", "#FFD8FFB8");
+        AddWinFormsNoteColorItem(parent, "パステルブルー", "#FFCDEBFF");
+        AddWinFormsNoteColorItem(parent, "パステルピンク", "#FFFFD1EA");
+        AddWinFormsNoteColorItem(parent, "パステルラベンダー", "#FFE7D5FF");
+        AddWinFormsNoteColorItem(parent, "パステルピーチ", "#FFFFD8B8");
+        AddWinFormsNoteColorItem(parent, "パステルミント", "#FFCFFFF1");
+        AddWinFormsNoteColorItem(parent, "パステルクリーム", "#FFFFF1C6");
+
+        parent.DropDownItems.Add(new WinFormsToolStripSeparator());
+        parent.DropDownItems.Add(CreateWinFormsMenuItem("その他の色...", () =>
+        {
+            var picked = PickColor(_note.Color);
+            if (picked is not null)
+            {
+                AddOrPromoteCustomColor(picked);
+                _note.Color = picked;
+                UpdateVisualMode();
+                MarkChanged();
+            }
+        }));
+
+        var opacityMenu = new WinFormsToolStripMenuItem(UiText.T("透明度", "Opacity"));
+        foreach (var pair in new[] { ("100%", 1.0), ("90%", 0.9), ("80%", 0.8), ("70%", 0.7), ("60%", 0.6), ("50%", 0.5), ("35%", 0.35) })
+        {
+            opacityMenu.DropDownItems.Add(CreateWinFormsMenuItem(pair.Item1, () =>
+            {
+                _note.PanelOpacity = pair.Item2;
+                UpdateVisualMode();
+                MarkChanged();
+            }));
+        }
+        parent.DropDownItems.Add(opacityMenu);
+    }
+
+    private void AddWinFormsNoteColorItem(WinFormsToolStripMenuItem parent, string label, string color)
+    {
+        var item = CreateWinFormsMenuItem(label, () =>
+        {
+            _note.Color = color;
+            UpdateVisualMode();
+            MarkChanged();
+        });
+        item.Image = CreateWinFormsColorSwatch(color);
+        parent.DropDownItems.Add(item);
+    }
+
+    private void BuildWinFormsFontMenu(WinFormsToolStripMenuItem parent)
+    {
+        var familyMenu = new WinFormsToolStripMenuItem(UiText.T("フォントタイプ", "Font family"));
+        foreach (var font in new[] { "Yu Gothic UI", "Meiryo", "Segoe UI", "Consolas", "Impact", "MS Gothic", "BIZ UDPGothic" })
+        {
+            var fontName = font;
+            familyMenu.DropDownItems.Add(CreateWinFormsMenuItem(fontName, () =>
+            {
+                _note.FontFamily = fontName;
+                ApplyNoteTextStyle();
+                MarkChanged();
+            }));
+        }
+        parent.DropDownItems.Add(familyMenu);
+
+        var sizeMenu = new WinFormsToolStripMenuItem(UiText.T("フォントサイズ", "Font size"));
+        foreach (var size in new double[] { 10, 12, 14, 15, 16, 18, 20, 24, 28, 36 })
+        {
+            sizeMenu.DropDownItems.Add(CreateWinFormsMenuItem(size.ToString(CultureInfo.InvariantCulture), () =>
+            {
+                _note.FontSize = size;
+                ApplyNoteTextStyle();
+                MarkChanged();
+            }));
+        }
+        parent.DropDownItems.Add(sizeMenu);
+
+        var colorMenu = new WinFormsToolStripMenuItem(UiText.T("フォント色", "Font color"));
+        for (var i = 0; i < RecentCustomFontColors.Count; i++)
+        {
+            var index = i;
+            var color = RecentCustomFontColors[i];
+            var item = CreateWinFormsMenuItem("追加色 " + (i + 1) + "  " + color, () =>
+            {
+                _note.FontColor = color;
+                ApplyNoteTextStyle();
+                RenderCards();
+                MarkChanged();
+            });
+            item.Image = CreateWinFormsColorSwatch(color);
+            item.MouseUp += (_, e) =>
+            {
+                if (e.Button == WinFormsMouseButtons.Right)
+                {
+                    ReplaceCustomFontColorSlot(index);
+                }
+            };
+            colorMenu.DropDownItems.Add(item);
+        }
+
+        if (RecentCustomFontColors.Count > 0)
+        {
+            colorMenu.DropDownItems.Add(new WinFormsToolStripSeparator());
+        }
+
+        AddWinFormsFontColorItem(colorMenu, "黒", "#FF262219");
+        AddWinFormsFontColorItem(colorMenu, "濃紺", "#FF1B2A5B");
+        AddWinFormsFontColorItem(colorMenu, "濃茶", "#FF4A2D18");
+        AddWinFormsFontColorItem(colorMenu, "赤", "#FF8A1F1F");
+        AddWinFormsFontColorItem(colorMenu, "緑", "#FF1F6B38");
+        AddWinFormsFontColorItem(colorMenu, "白", "#FFFFFFFF");
+
+        colorMenu.DropDownItems.Add(new WinFormsToolStripSeparator());
+        colorMenu.DropDownItems.Add(CreateWinFormsMenuItem("その他の色...", () =>
+        {
+            var picked = PickColor(GetBodyFontColor());
+            if (picked is not null)
+            {
+                AddOrPromoteCustomFontColor(picked);
+                _note.FontColor = picked;
+                ApplyNoteTextStyle();
+                RenderCards();
+                MarkChanged();
+            }
+        }));
+
+        parent.DropDownItems.Add(colorMenu);
+    }
+
+    private void AddWinFormsFontColorItem(WinFormsToolStripMenuItem parent, string label, string color)
+    {
+        var item = CreateWinFormsMenuItem(label, () =>
+        {
+            _note.FontColor = color;
+            ApplyNoteTextStyle();
+            RenderCards();
+            MarkChanged();
+        });
+        item.Image = CreateWinFormsColorSwatch(color);
+        parent.DropDownItems.Add(item);
+    }
+
+    private void ReloadInlineBrowser(NoteBlock block)
+    {
+        block.BrowserThumbnailMode = false;
+        block.BrowserInlineMode = true;
+        _inlinePreviewBlockId = block.Id;
+        block.BrowserLastRefreshAt = DateTime.Now;
+
+        if (_inlineBrowsers.TryGetValue(block.Id, out var browser))
+        {
+            try
+            {
+                browser.Reload();
+            }
+            catch
+            {
+            }
+        }
+
+        MarkChanged();
+    }
+
+    private async Task CopyCurrentBrowserViewToNewNoteAsync(NoteBlock block)
+    {
+        if (block.Type != NoteBlockType.Url || IsHeavyInlineBrowserUrl(block.Source))
+        {
+            return;
+        }
+
+        block.BrowserThumbnailMode = false;
+        block.BrowserInlineMode = true;
+        _inlinePreviewBlockId = block.Id;
+
+        if (!_inlineBrowsers.TryGetValue(block.Id, out var browser))
+        {
+            RenderCards();
+            await Dispatcher.InvokeAsync(() => { }, DispatcherPriority.Background);
+            _inlineBrowsers.TryGetValue(block.Id, out browser);
+        }
+
+        if (browser is null)
+        {
+            return;
+        }
+
+        try
+        {
+            await browser.EnsureCoreWebView2Async(await WebView2EnvironmentService.GetEnvironmentAsync());
+
+            Directory.CreateDirectory(MediaStorageService.MediaCopiesDirectory);
+            var path = Path.Combine(
+                MediaStorageService.MediaCopiesDirectory,
+                "browser_capture_" + DateTime.Now.ToString("yyyyMMdd_HHmmss_fff", CultureInfo.InvariantCulture) + "_" + Guid.NewGuid().ToString("N")[..8] + ".png");
+
+            await using (var stream = File.Create(path))
+            {
+                await browser.CoreWebView2.CapturePreviewAsync(
+                    Microsoft.Web.WebView2.Core.CoreWebView2CapturePreviewImageFormat.Png,
+                    stream);
+            }
+
+            var sourceUrl = string.Empty;
+            try
+            {
+                sourceUrl = browser.CoreWebView2.Source ?? string.Empty;
+            }
+            catch
+            {
+            }
+
+            if (string.IsNullOrWhiteSpace(sourceUrl))
+            {
+                sourceUrl = block.Source;
+            }
+
+            var title = UiText.T("ブラウザキャプチャ", "Browser capture");
+            try
+            {
+                if (Uri.TryCreate(sourceUrl, UriKind.Absolute, out var uri) && !string.IsNullOrWhiteSpace(uri.Host))
+                {
+                    title = uri.Host;
+                }
+            }
+            catch
+            {
+            }
+
+            BrowserImageCopyRequested?.Invoke(
+                this,
+                new BrowserImageCopyRequestedEventArgs(path, sourceUrl, title, Left, Top, ActualWidth, ActualHeight));
+        }
+        catch
+        {
+            // キャプチャに失敗した場合は何もしない。WebView2 Runtime/サイト保護/描画タイミングの影響を想定。
+        }
+    }
+
+    private void ShowBlockContextMenuWinForms(NoteBlock block)
+    {
+        var menu = CreateDarkWinFormsMenu();
+
+        menu.Items.Add(CreateWinFormsMenuItem("プレビュー/開く", () => TryOpenPreview(block)));
+
+        if (block.Type == NoteBlockType.Url)
+        {
+            if (IsHeavyInlineBrowserUrl(block.Source))
+            {
+                menu.Items.Add(CreateWinFormsMenuItem("外部ブラウザで開く", () => OpenBlockWithDefaultApp(block)));
+            }
+            else
+            {
+                menu.Items.Add(CreateWinFormsMenuItem("現在表示を新規付箋へコピー", () =>
+                {
+                    _ = CopyCurrentBrowserViewToNewNoteAsync(block);
+                }));
+            }
+        }
+
+        if (IsResizableMedia(block))
+        {
+            AddWinFormsMediaDisplayMenu(menu, block);
+            menu.Items.Add(new WinFormsToolStripSeparator());
+        }
+
+        if (block.Type == NoteBlockType.Url && !IsHeavyInlineBrowserUrl(block.Source))
+        {
+            menu.Items.Add(CreateWinFormsMenuItem("ブラウザを更新", () =>
+            {
+                ReloadInlineBrowser(block);
+            }));
+
+            menu.Items.Add(CreateWinFormsMenuItem("表示されたURLを設定", () =>
+            {
+                SetBlockUrlToCurrentBrowser(block);
+            }));
+
+            menu.Items.Add(CreateWinFormsMenuItem(block.BrowserRefreshMinutes > 0 ? UiText.T($"ブラウザ内定期更新: {block.BrowserRefreshMinutes}分", $"Browser auto-refresh: {block.BrowserRefreshMinutes} min") : UiText.T("ブラウザ内定期更新...", "Browser auto-refresh..."), () =>
+            {
+                OpenBrowserRefreshSettings(block);
+            }));
+
+            var timer = CreateWinFormsMenuItem("ブラウザ内タイマー表示", () =>
+            {
+                block.BrowserShowTimer = !block.BrowserShowTimer;
+                RenderCards();
+                MarkChanged();
+            });
+            timer.Checked = block.BrowserShowTimer;
+            menu.Items.Add(timer);
+
+            var loop = CreateWinFormsMenuItem("ループ表示", () =>
+            {
+                block.BrowserLoopEnabled = !block.BrowserLoopEnabled;
+                RenderCards();
+                MarkChanged();
+            });
+            loop.Checked = block.BrowserLoopEnabled;
+            menu.Items.Add(loop);
+
+            menu.Items.Add(CreateWinFormsMenuItem("拡張機能を管理", () => OpenBrowserExtensionManager(block)));
+
+            menu.Items.Add(new WinFormsToolStripSeparator());
+        }
+
+        menu.Items.Add(CreateWinFormsMenuItem("メディアをクリップボードへコピー", () => CopyBlockToClipboard(block, copyAsFileDrop: true)));
+        menu.Items.Add(CreateWinFormsMenuItem("パス/URLをコピー", () => CopyBlockToClipboard(block, copyAsFileDrop: false)));
+
+        menu.Items.Add(CreateWinFormsMenuItem("コピー元の場所を開く", () =>
+        {
+            var preferred = GetPreferredExistingSource(block);
+            if (File.Exists(preferred))
+            {
+                var dir = Path.GetDirectoryName(preferred);
+                if (!string.IsNullOrWhiteSpace(dir)) OpenSource(dir);
+            }
+            else
+            {
+                OpenSource(preferred);
+            }
+        }));
+
+        menu.Items.Add(CreateWinFormsMenuItem("保存コピーの場所を開く", () =>
+        {
+            if (File.Exists(block.Source))
+            {
+                var dir = Path.GetDirectoryName(block.Source);
+                if (!string.IsNullOrWhiteSpace(dir)) OpenSource(dir);
+            }
+            else
+            {
+                OpenSource(block.Source);
+            }
+        }));
+
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem("メディアを削除", () =>
+        {
+            StopInlineBrowserForBlock(block.Id);
+            _note.Blocks.Remove(block);
+            RenderCards();
+            MarkChanged();
+        }));
+
+        ShowDarkWinFormsMenu(menu);
+    }
+
+    private void AddWinFormsMediaDisplayMenu(WinFormsContextMenuStrip menu, NoteBlock block)
+    {
+        menu.Items.Add(CreateWinFormsMenuItem(block.MediaFillNote ? "枠内表示" : "付箋内全表示", () =>
+        {
+            block.MediaFillNote = !block.MediaFillNote;
+            RenderCards();
+            MarkChanged();
+        }));
+
+        var size = new WinFormsToolStripMenuItem(UiText.T("メディアサイズ", "Media size"));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("小さめ", () => SetMediaPreset(block, 0.62, 0.70)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("標準", () => SetMediaPreset(block, 1.0, 1.0)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("大きめ", () => SetMediaPreset(block, 1.25, 1.25)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("特大", () => SetMediaPreset(block, 1.60, 1.55)));
+        size.DropDownItems.Add(new WinFormsToolStripSeparator());
+        size.DropDownItems.Add(CreateWinFormsMenuItem("少し大きく", () => GrowMediaSize(block, 40)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("少し小さく", () => GrowMediaSize(block, -40)));
+        size.DropDownItems.Add(new WinFormsToolStripSeparator());
+        size.DropDownItems.Add(CreateWinFormsMenuItem("横幅を少し広げる", () => GrowMediaWidth(block, 40)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("横幅を少し縮める", () => GrowMediaWidth(block, -40)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("横幅をリセット", () => ResetMediaWidth(block)));
+        size.DropDownItems.Add(new WinFormsToolStripSeparator());
+        size.DropDownItems.Add(CreateWinFormsMenuItem("縦幅を少し広げる", () => GrowMediaHeight(block, 40)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("縦幅を少し縮める", () => GrowMediaHeight(block, -40)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("縦幅をリセット", () => ResetMediaHeight(block)));
+        size.DropDownItems.Add(new WinFormsToolStripSeparator());
+        size.DropDownItems.Add(CreateWinFormsMenuItem("サイズをリセット", () => ResetMediaSize(block)));
+        size.DropDownItems.Add(CreateWinFormsMenuItem("中身の拡縮/位置をリセット", () =>
+        {
+            ResetMediaViewport(block);
+            RenderCards();
+            MarkChanged();
+        }));
+        menu.Items.Add(size);
+    }
+
+    private WinFormsContextMenuStrip CreateDarkWinFormsMenu()
+    {
+        var menu = new WinFormsContextMenuStrip
+        {
+            BackColor = DrawingColor.FromArgb(32, 32, 34),
+            ForeColor = DrawingColor.WhiteSmoke,
+            Font = new DrawingFont("Yu Gothic UI", 10.0f, DrawingFontStyle.Regular),
+            ShowImageMargin = false,
+            ShowCheckMargin = false
+        };
+        menu.Renderer = new DarkToolStripRenderer();
+        return menu;
+    }
+
+    private void ShowDarkWinFormsMenu(WinFormsContextMenuStrip menu)
+    {
+        if (_winFormsMenuOpen)
+        {
+            // 連続右クリック/再入でContextMenuStripが重なると不安定になりやすいので抑制。
+            try
+            {
+                menu.Dispose();
+            }
+            catch
+            {
+            }
+
+            return;
+        }
+
+        StyleWinFormsMenu(menu);
+        _winFormsMenuOpen = true;
+
+        menu.Closed += (_, _) =>
+        {
+            _winFormsMenuOpen = false;
+            QueueWinFormsMenuDispose(menu);
+        };
+
+        try
+        {
+            menu.Show(WinFormsCursor.Position);
+        }
+        catch
+        {
+            _winFormsMenuOpen = false;
+            QueueWinFormsMenuDispose(menu);
+        }
+    }
+
+    private void QueueWinFormsMenuDispose(WinFormsContextMenuStrip menu)
+    {
+        // 閉じた瞬間にDisposeすると、サブメニュー/内部ハンドル破棄と競合してWPFアプリが不安定になることがある。
+        // そのためDispatcherで遅延破棄する。
+        _pendingMenuDispose.Add(menu);
+
+        var cleanupTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(1200)
+        };
+
+        cleanupTimer.Tick += (_, _) =>
+        {
+            cleanupTimer.Stop();
+            try
+            {
+                _pendingMenuDispose.Remove(menu);
+                menu.Dispose();
+            }
+            catch
+            {
+            }
+        };
+
+        cleanupTimer.Start();
+    }
+
+    private WinFormsToolStripMenuItem CreateWinFormsMenuItem(string text, Action action)
+    {
+        var item = new WinFormsToolStripMenuItem(UiText.Translate(text));
+        item.Click += (_, _) =>
+        {
+            try
+            {
+                Dispatcher.Invoke(action);
+            }
+            catch
+            {
+                // メニュー実行でアプリを落とさない。
+            }
+        };
+        return item;
+    }
+
+    private static void StyleWinFormsMenu(System.Windows.Forms.ToolStripDropDown menu)
+    {
+        menu.BackColor = DrawingColor.FromArgb(32, 32, 34);
+        menu.ForeColor = DrawingColor.WhiteSmoke;
+        menu.Font = new DrawingFont("Yu Gothic UI", 10.0f, DrawingFontStyle.Regular);
+        menu.Renderer = new DarkToolStripRenderer();
+        menu.Padding = new System.Windows.Forms.Padding(0);
+        menu.Margin = new System.Windows.Forms.Padding(0);
+
+        if (menu is System.Windows.Forms.ToolStripDropDownMenu dropDown)
+        {
+            // 色チップがあるメニューだけImageMarginを残す。通常メニューは詰める。
+            var hasImages = dropDown.Items
+                .OfType<WinFormsToolStripMenuItem>()
+                .Any(x => x.Image is not null);
+            dropDown.ShowImageMargin = hasImages;
+            dropDown.ShowCheckMargin = false;
+            dropDown.Padding = new System.Windows.Forms.Padding(0);
+            dropDown.Margin = new System.Windows.Forms.Padding(0);
+        }
+
+        foreach (WinFormsToolStripItem item in menu.Items)
+        {
+            item.BackColor = DrawingColor.FromArgb(32, 32, 34);
+            item.ForeColor = item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166);
+            item.Font = new DrawingFont("Yu Gothic UI", 10.0f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
+            item.Padding = new System.Windows.Forms.Padding(8, 4, 8, 4);
+            item.Margin = new System.Windows.Forms.Padding(0);
+
+            if (item is WinFormsToolStripMenuItem menuItem)
+            {
+                StyleWinFormsMenu(menuItem.DropDown);
+                AttachTightSubmenuPosition(menuItem);
+            }
+        }
+    }
+
+    private static void AttachTightSubmenuPosition(WinFormsToolStripMenuItem menuItem)
+    {
+        if (Equals(menuItem.Tag, "MvStickyTightSubmenuAttached"))
+        {
+            return;
+        }
+
+        menuItem.Tag = "MvStickyTightSubmenuAttached";
+
+        menuItem.DropDownOpening += (_, _) =>
+        {
+            try
+            {
+                StyleWinFormsMenu(menuItem.DropDown);
+            }
+            catch
+            {
+            }
+        };
+
+        menuItem.DropDownOpened += (_, _) =>
+        {
+            try
+            {
+                if (menuItem.Owner is null)
+                {
+                    return;
+                }
+
+                // WinForms既定だと親メニューとサブメニューの間に数px隙間が出る環境があるため、親項目右端へ寄せ直す。
+                var screen = menuItem.Owner.PointToScreen(new DrawingPoint(menuItem.Bounds.Right - 1, menuItem.Bounds.Top));
+                menuItem.DropDown.Location = screen;
+            }
+            catch
+            {
+            }
+        };
+    }
+
+    private static DrawingBitmap CreateWinFormsColorSwatch(string color)
+    {
+        var bitmap = new DrawingBitmap(16, 16);
+        using var g = DrawingGraphics.FromImage(bitmap);
+        g.Clear(DrawingColor.FromArgb(32, 32, 34));
+        using var brush = new DrawingSolidBrush(ParseDrawingColor(color));
+        using var pen = new DrawingPen(DrawingColor.FromArgb(220, 230, 230, 230));
+        g.FillRectangle(brush, 2, 2, 12, 12);
+        g.DrawRectangle(pen, 2, 2, 12, 12);
+        return bitmap;
+    }
+
+    private static DrawingColor ParseDrawingColor(string color)
+    {
+        try
+        {
+            var text = color.Trim().TrimStart('#');
+            if (text.Length == 8)
+            {
+                return DrawingColor.FromArgb(
+                    Convert.ToByte(text.Substring(0, 2), 16),
+                    Convert.ToByte(text.Substring(2, 2), 16),
+                    Convert.ToByte(text.Substring(4, 2), 16),
+                    Convert.ToByte(text.Substring(6, 2), 16));
+            }
+
+            if (text.Length == 6)
+            {
+                return DrawingColor.FromArgb(
+                    255,
+                    Convert.ToByte(text.Substring(0, 2), 16),
+                    Convert.ToByte(text.Substring(2, 2), 16),
+                    Convert.ToByte(text.Substring(4, 2), 16));
+            }
+        }
+        catch
+        {
+        }
+
+        return DrawingColor.White;
+    }
+
+    private sealed class DarkToolStripRenderer : System.Windows.Forms.ToolStripProfessionalRenderer
+    {
+        public DarkToolStripRenderer() : base(new DarkColorTable())
+        {
+        }
+
+        protected override void OnRenderMenuItemBackground(System.Windows.Forms.ToolStripItemRenderEventArgs e)
+        {
+            var color = e.Item.Selected
+                ? DrawingColor.FromArgb(54, 60, 74)
+                : DrawingColor.FromArgb(32, 32, 34);
+            using var brush = new DrawingSolidBrush(color);
+            e.Graphics.FillRectangle(brush, new System.Drawing.Rectangle(DrawingPoint.Empty, e.Item.Size));
+        }
+
+        protected override void OnRenderItemText(System.Windows.Forms.ToolStripItemTextRenderEventArgs e)
+        {
+            e.TextColor = e.Item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166);
+            base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderSeparator(System.Windows.Forms.ToolStripSeparatorRenderEventArgs e)
+        {
+            using var pen = new DrawingPen(DrawingColor.FromArgb(74, 78, 92));
+            var y = e.Item.Height / 2;
+            e.Graphics.DrawLine(pen, 8, y, e.Item.Width - 8, y);
+        }
+
+        protected override void OnRenderToolStripBorder(System.Windows.Forms.ToolStripRenderEventArgs e)
+        {
+            using var pen = new DrawingPen(DrawingColor.FromArgb(84, 88, 104));
+            var rect = new System.Drawing.Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
+            e.Graphics.DrawRectangle(pen, rect);
+        }
+    }
+
+    private sealed class DarkColorTable : System.Windows.Forms.ProfessionalColorTable
+    {
+        public override DrawingColor MenuBorder => DrawingColor.FromArgb(84, 88, 104);
+        public override DrawingColor MenuItemBorder => DrawingColor.FromArgb(72, 98, 136);
+        public override DrawingColor MenuItemSelected => DrawingColor.FromArgb(54, 60, 74);
+        public override DrawingColor MenuItemSelectedGradientBegin => DrawingColor.FromArgb(54, 60, 74);
+        public override DrawingColor MenuItemSelectedGradientEnd => DrawingColor.FromArgb(54, 60, 74);
+        public override DrawingColor MenuItemPressedGradientBegin => DrawingColor.FromArgb(46, 52, 64);
+        public override DrawingColor MenuItemPressedGradientEnd => DrawingColor.FromArgb(46, 52, 64);
+        public override DrawingColor ToolStripDropDownBackground => DrawingColor.FromArgb(32, 32, 34);
+        public override DrawingColor ImageMarginGradientBegin => DrawingColor.FromArgb(32, 32, 34);
+        public override DrawingColor ImageMarginGradientMiddle => DrawingColor.FromArgb(32, 32, 34);
+        public override DrawingColor ImageMarginGradientEnd => DrawingColor.FromArgb(32, 32, 34);
+    }
+
+    private void AddOrPromoteCustomColor(string color)
+    {
+        if (string.IsNullOrWhiteSpace(color))
+        {
+            return;
+        }
+
+        RecentCustomNoteColors.RemoveAll(x => string.Equals(x, color, StringComparison.OrdinalIgnoreCase));
+        RecentCustomNoteColors.Insert(0, color);
+        while (RecentCustomNoteColors.Count > 8)
+        {
+            RecentCustomNoteColors.RemoveAt(RecentCustomNoteColors.Count - 1);
+        }
+
+        SaveRecentCustomNoteColors();
+        RefreshContextMenu();
+    }
+
+    private void AddOrPromoteCustomFontColor(string color)
+    {
+        if (string.IsNullOrWhiteSpace(color))
+        {
+            return;
+        }
+
+        RecentCustomFontColors.RemoveAll(x => string.Equals(x, color, StringComparison.OrdinalIgnoreCase));
+        RecentCustomFontColors.Insert(0, color);
+        while (RecentCustomFontColors.Count > 8)
+        {
+            RecentCustomFontColors.RemoveAt(RecentCustomFontColors.Count - 1);
+        }
+
+        SaveRecentCustomFontColors();
+        RefreshContextMenu();
+    }
+
+    private static System.Windows.Style CreateSafeDarkMenuItemStyle()
+    {
+        var style = new System.Windows.Style(typeof(WpfMenuItem));
+        style.Setters.Add(new Setter(Control.ForegroundProperty, DarkMenuForeground));
+        style.Setters.Add(new Setter(Control.BackgroundProperty, DarkMenuBackground));
+        style.Setters.Add(new Setter(Control.FontSizeProperty, 15.0));
+        style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(14, 8, 14, 8)));
+        style.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 32.0));
+        return style;
+    }
+
+    private static readonly WpfBrush DarkMenuBackground = new SolidColorBrush(WpfColor.FromRgb(24, 24, 28));
+    private static readonly WpfBrush DarkMenuHoverBackground = new SolidColorBrush(WpfColor.FromRgb(44, 48, 58));
+    private static readonly WpfBrush DarkMenuForeground = new SolidColorBrush(WpfColor.FromRgb(245, 245, 248));
+    private static readonly WpfBrush DarkMenuBorder = new SolidColorBrush(WpfColor.FromRgb(82, 86, 104));
+
+    private static void ApplyDarkContextMenuStyle(WpfContextMenu menu)
+    {
+        // WPF標準テンプレートは触らず、内部リソース名に合わせて黒系へ寄せる。
+        menu.Background = DarkMenuBackground;
+        menu.Foreground = DarkMenuForeground;
+        menu.BorderBrush = DarkMenuBorder;
+        menu.BorderThickness = new Thickness(1);
+        menu.FontSize = 13;
+        menu.Padding = new Thickness(3, 3, 3, 3);
+        ApplyDarkMenuResources(menu.Resources);
+        ApplySimpleDarkMenuItems(menu.Items);
+    }
+
+    private static void TryApplyDarkContextMenuStyle(WpfContextMenu menu)
+    {
+        try
+        {
+            ApplyDarkContextMenuStyle(menu);
+        }
+        catch
+        {
+            // 見た目調整に失敗しても、右クリックメニュー自体は必ず出す。
+        }
+    }
+
+    private static void ApplyDarkMenuResources(ResourceDictionary resources)
+    {
+        // SystemColors系
+        resources[SystemColors.HighlightBrushKey] = DarkMenuHoverBackground;
+        resources[SystemColors.HighlightTextBrushKey] = DarkMenuForeground;
+        resources[SystemColors.MenuBrushKey] = DarkMenuBackground;
+        resources[SystemColors.MenuTextBrushKey] = DarkMenuForeground;
+        resources[SystemColors.ControlBrushKey] = DarkMenuBackground;
+        resources[SystemColors.ControlTextBrushKey] = DarkMenuForeground;
+        resources[SystemColors.WindowBrushKey] = DarkMenuBackground;
+        resources[SystemColors.WindowTextBrushKey] = DarkMenuForeground;
+        resources[SystemColors.ControlLightBrushKey] = DarkMenuBackground;
+        resources[SystemColors.ControlLightLightBrushKey] = DarkMenuBackground;
+        resources[SystemColors.ControlDarkBrushKey] = DarkMenuBorder;
+        resources[SystemColors.ControlDarkDarkBrushKey] = DarkMenuBorder;
+
+        // Aero2/PresentationFramework系の内部キー。存在しない環境では単なる未使用リソースになる。
+        resources["Menu.Static.Background"] = DarkMenuBackground;
+        resources["Menu.Static.Border"] = DarkMenuBorder;
+        resources["Menu.Static.Foreground"] = DarkMenuForeground;
+        resources["Menu.Static.Separator"] = DarkMenuBorder;
+        resources["MenuItem.Static.Background"] = DarkMenuBackground;
+        resources["MenuItem.Static.Border"] = DarkMenuBackground;
+        resources["MenuItem.Static.Foreground"] = DarkMenuForeground;
+        resources["MenuItem.Highlight.Background"] = DarkMenuHoverBackground;
+        resources["MenuItem.Highlight.Border"] = new SolidColorBrush(WpfColor.FromRgb(52, 167, 232));
+        resources["MenuItem.Selected.Background"] = DarkMenuHoverBackground;
+        resources["MenuItem.Selected.Border"] = new SolidColorBrush(WpfColor.FromRgb(52, 167, 232));
+        resources["MenuItem.Disabled.Foreground"] = new SolidColorBrush(WpfColor.FromRgb(150, 150, 156));
+        resources["MenuItem.Separator.Background"] = DarkMenuBorder;
+        resources["MenuItem.GlyphPanel.Background"] = DarkMenuBackground;
+    }
+
+    private static void ApplySimpleDarkMenuItems(ItemCollection items)
+    {
+        foreach (var obj in items.Cast<object>().ToList())
+        {
+            if (obj is WpfSeparator separator)
+            {
+                // 標準Separatorの左アイコン列が白く出るため、WPF側では削除。
+                items.Remove(separator);
+                continue;
+            }
+
+            if (obj is WpfMenuItem item)
+            {
+                item.Foreground = DarkMenuForeground;
+                item.Background = DarkMenuBackground;
+                item.FontSize = 13;
+                item.Padding = new Thickness(10, 4, 10, 4);
+                item.MinHeight = 25;
+                ApplyDarkMenuResources(item.Resources);
+
+                // 非カラー項目は本当にアイコン無しに戻す。
+                // 色メニュー項目だけ CreateColorMenuIcon の色チップを残す。
+                if (item.Icon is Border border && Equals(border.Tag, "MvStickyDarkSpacer"))
+                {
+                    item.Icon = null;
+                }
+
+                if (item.Items.Count > 0)
+                {
+                    ApplySimpleDarkMenuItems(item.Items);
+                }
+            }
+        }
+    }
+
     private WpfContextMenu BuildContextMenu()
     {
         var menu = new WpfContextMenu();
 
-        var edit = new WpfMenuItem { Header = "編集する" };
-        edit.Click += (_, _) => SetEditMode(true);
-        menu.Items.Add(edit);
+        var copyAll = new WpfMenuItem { Header = "全文コピー" };
+        copyAll.Click += (_, _) =>
+        {
+            var text = string.Join(Environment.NewLine, new[]
+            {
+                _note.TitleText,
+                _note.Text,
+                string.Join(Environment.NewLine, _note.Blocks.Select(GetPreferredDisplaySource))
+            }.Where(x => !string.IsNullOrWhiteSpace(x)));
+            WpfClipboard.SetText(text);
+        };
+        menu.Items.Add(copyAll);
 
-        var finishEdit = new WpfMenuItem { Header = "編集終了" };
-        finishEdit.Click += (_, _) => SetEditMode(false);
-        menu.Items.Add(finishEdit);
+        var copySelected = new WpfMenuItem { Header = "選択をコピー" };
+        copySelected.Click += (_, _) =>
+        {
+            var selected = _editor.IsVisible ? _editor.SelectedText : string.Empty;
+            if (string.IsNullOrEmpty(selected) && _titleEditor.IsVisible)
+            {
+                selected = _titleEditor.SelectedText;
+            }
+            if (!string.IsNullOrEmpty(selected))
+            {
+                WpfClipboard.SetText(selected);
+            }
+        };
+        menu.Items.Add(copySelected);
 
-        var paste = new WpfMenuItem { Header = "クリップボードから貼り付け" };
+        var paste = new WpfMenuItem { Header = "貼付け" };
         paste.Click += (_, _) => PasteFromClipboard();
         menu.Items.Add(paste);
 
@@ -464,14 +2690,35 @@ public sealed class StickyNoteWindow : WpfWindow
         };
         menu.Items.Add(topmost);
 
+        var hide = new WpfMenuItem { Header = "この付箋を非表示" };
+        hide.Click += (_, _) => Hide();
+        menu.Items.Add(hide);
+
+        menu.Items.Add(new WpfSeparator());
+
+        var openFolder = new WpfMenuItem { Header = "添付元を開く" };
+        openFolder.Click += (_, _) => OpenAllExistingSources();
+        menu.Items.Add(openFolder);
+
+        menu.Items.Add(new WpfSeparator());
+
         var colors = new WpfMenuItem { Header = "付箋の色" };
-        AddColorItem(colors, "黄色", "#FFFFF3A3");
-        AddColorItem(colors, "ライトグリーン", "#FFE7F7D6");
-        AddColorItem(colors, "ライトブルー", "#FFDCEEFF");
-        AddColorItem(colors, "ピンク", "#FFFFDDEC");
-        AddColorItem(colors, "ラベンダー", "#FFEDE4FF");
-        AddColorItem(colors, "ピーチ", "#FFFFE1D6");
-        AddColorItem(colors, "ミント", "#FFEAF7F2");
+        for (var i = 0; i < RecentCustomNoteColors.Count; i++)
+        {
+            AddCustomColorItem(colors, i);
+        }
+        if (RecentCustomNoteColors.Count > 0)
+        {
+            colors.Items.Add(new WpfSeparator());
+        }
+        AddColorItem(colors, "パステル黄色", "#FFFFF6A8");
+        AddColorItem(colors, "パステルグリーン", "#FFD8FFB8");
+        AddColorItem(colors, "パステルブルー", "#FFCDEBFF");
+        AddColorItem(colors, "パステルピンク", "#FFFFD1EA");
+        AddColorItem(colors, "パステルラベンダー", "#FFE7D5FF");
+        AddColorItem(colors, "パステルピーチ", "#FFFFD8B8");
+        AddColorItem(colors, "パステルミント", "#FFCFFFF1");
+        AddColorItem(colors, "パステルクリーム", "#FFFFF1C6");
         colors.Items.Add(new WpfSeparator());
         var otherNoteColor = new WpfMenuItem { Header = "その他の色..." };
         otherNoteColor.Click += (_, _) =>
@@ -479,12 +2726,28 @@ public sealed class StickyNoteWindow : WpfWindow
             var picked = PickColor(_note.Color);
             if (picked is not null)
             {
+                AddOrPromoteCustomColor(picked);
                 _note.Color = picked;
                 UpdateVisualMode();
                 MarkChanged();
             }
         };
         colors.Items.Add(otherNoteColor);
+
+        var opacityMenu = new WpfMenuItem { Header = "透明度" };
+        foreach (var pair in new[] { ("100%", 1.0), ("90%", 0.9), ("80%", 0.8), ("70%", 0.7), ("60%", 0.6), ("50%", 0.5), ("35%", 0.35) })
+        {
+            var item = new WpfMenuItem { Header = pair.Item1 };
+            item.Click += (_, _) =>
+            {
+                _note.PanelOpacity = pair.Item2;
+                UpdateVisualMode();
+                MarkChanged();
+            };
+            opacityMenu.Items.Add(item);
+        }
+        colors.Items.Add(opacityMenu);
+
         menu.Items.Add(colors);
 
         var fontMenu = new WpfMenuItem { Header = "フォント" };
@@ -504,6 +2767,14 @@ public sealed class StickyNoteWindow : WpfWindow
         fontMenu.Items.Add(sizeMenu);
 
         var colorMenu = new WpfMenuItem { Header = "フォント色" };
+        for (var i = 0; i < RecentCustomFontColors.Count; i++)
+        {
+            AddCustomFontColorItem(colorMenu, i);
+        }
+        if (RecentCustomFontColors.Count > 0)
+        {
+            colorMenu.Items.Add(new WpfSeparator());
+        }
         AddFontColorItem(colorMenu, "黒", "#FF262219");
         AddFontColorItem(colorMenu, "濃紺", "#FF1B2A5B");
         AddFontColorItem(colorMenu, "濃茶", "#FF4A2D18");
@@ -514,11 +2785,13 @@ public sealed class StickyNoteWindow : WpfWindow
         var otherFontColor = new WpfMenuItem { Header = "その他の色..." };
         otherFontColor.Click += (_, _) =>
         {
-            var picked = PickColor(_note.FontColor);
+            var picked = PickColor(GetBodyFontColor());
             if (picked is not null)
             {
+                AddOrPromoteCustomFontColor(picked);
                 _note.FontColor = picked;
                 ApplyNoteTextStyle();
+                RenderCards();
                 MarkChanged();
             }
         };
@@ -529,22 +2802,11 @@ public sealed class StickyNoteWindow : WpfWindow
 
         menu.Items.Add(new WpfSeparator());
 
-        var openFolder = new WpfMenuItem { Header = "添付元を開く" };
-        openFolder.Click += (_, _) => OpenAllExistingSources();
-        menu.Items.Add(openFolder);
-
-        menu.Items.Add(new WpfSeparator());
-
-        var hide = new WpfMenuItem { Header = "付箋を非表示" };
-        hide.Click += (_, _) => Hide();
-        menu.Items.Add(hide);
-
-        menu.Items.Add(new WpfSeparator());
-
         var delete = new WpfMenuItem { Header = "この付箋を削除" };
         delete.Click += (_, _) => NoteDeleteRequested?.Invoke(this, EventArgs.Empty);
         menu.Items.Add(delete);
 
+        TryApplyDarkContextMenuStyle(menu);
         return menu;
     }
 
@@ -590,9 +2852,82 @@ public sealed class StickyNoteWindow : WpfWindow
         return DrawingColor.FromArgb(255, 255, 243, 163);
     }
 
+    private void AddCustomColorItem(WpfMenuItem parent, int index)
+    {
+        if (index < 0 || index >= RecentCustomNoteColors.Count)
+        {
+            return;
+        }
+
+        var color = RecentCustomNoteColors[index];
+        var item = new WpfMenuItem
+        {
+            Header = "追加色 " + (index + 1) + "  " + color,
+            Icon = CreateColorMenuIcon(color),
+            ToolTip = "左クリックで適用 / 右クリックでこの追加色を変更",
+            StaysOpenOnClick = true
+        };
+
+        item.Click += (_, _) =>
+        {
+            _note.Color = color;
+            UpdateVisualMode();
+            MarkChanged();
+        };
+
+        item.PreviewMouseRightButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            ReplaceCustomColorSlot(index);
+        };
+
+        item.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+        };
+
+        parent.Items.Add(item);
+    }
+
+    private void ReplaceCustomColorSlot(int index)
+    {
+        if (index < 0 || index >= RecentCustomNoteColors.Count)
+        {
+            return;
+        }
+
+        var oldColor = RecentCustomNoteColors[index];
+        var picked = PickColor(oldColor);
+        if (picked is null)
+        {
+            return;
+        }
+
+        RecentCustomNoteColors[index] = picked;
+
+        var normalized = RecentCustomNoteColors
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(8)
+            .ToList();
+
+        RecentCustomNoteColors.Clear();
+        RecentCustomNoteColors.AddRange(normalized);
+        SaveRecentCustomNoteColors();
+
+        _note.Color = picked;
+        UpdateVisualMode();
+        MarkChanged();
+        RefreshContextMenu();
+    }
+
     private void AddColorItem(WpfMenuItem parent, string label, string color)
     {
-        var item = new WpfMenuItem { Header = label };
+        var item = new WpfMenuItem
+        {
+            Header = label,
+            Icon = CreateColorMenuIcon(color)
+        };
         item.Click += (_, _) =>
         {
             _note.Color = color;
@@ -600,6 +2935,100 @@ public sealed class StickyNoteWindow : WpfWindow
             MarkChanged();
         };
         parent.Items.Add(item);
+    }
+
+    private static UIElement CreateColorMenuIcon(string color)
+    {
+        return new Grid
+        {
+            Width = 22,
+            Height = 20,
+            Background = DarkMenuBackground,
+            Children =
+            {
+                new Border
+                {
+                    Width = 13,
+                    Height = 13,
+                    CornerRadius = new CornerRadius(2),
+                    BorderThickness = new Thickness(1),
+                    BorderBrush = new SolidColorBrush(WpfColor.FromArgb(170, 220, 220, 220)),
+                    Background = MakeBrush(color, 255),
+                    HorizontalAlignment = WpfHorizontalAlignment.Center,
+                    VerticalAlignment = WpfVerticalAlignment.Center
+                }
+            }
+        };
+    }
+
+    private static List<string> LoadRecentCustomNoteColors()
+    {
+        try
+        {
+            if (!File.Exists(CustomColorsPath))
+            {
+                return new List<string>();
+            }
+
+            return File.ReadAllLines(CustomColorsPath)
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(8)
+                .ToList();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    private static void SaveRecentCustomNoteColors()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(CustomColorsPath)!);
+            File.WriteAllLines(CustomColorsPath, RecentCustomNoteColors.Take(8));
+        }
+        catch
+        {
+            // 色履歴の保存に失敗しても付箋動作は継続。
+        }
+    }
+
+    private static List<string> LoadRecentCustomFontColors()
+    {
+        try
+        {
+            if (!File.Exists(CustomFontColorsPath))
+            {
+                return new List<string>();
+            }
+
+            return File.ReadAllLines(CustomFontColorsPath)
+                .Select(x => x.Trim())
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Distinct(StringComparer.OrdinalIgnoreCase)
+                .Take(8)
+                .ToList();
+        }
+        catch
+        {
+            return new List<string>();
+        }
+    }
+
+    private static void SaveRecentCustomFontColors()
+    {
+        try
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(CustomFontColorsPath)!);
+            File.WriteAllLines(CustomFontColorsPath, RecentCustomFontColors.Take(8));
+        }
+        catch
+        {
+            // フォント色履歴の保存に失敗しても付箋動作は継続。
+        }
     }
 
     private void AddFontFamilyItem(WpfMenuItem parent, string fontFamily)
@@ -626,37 +3055,264 @@ public sealed class StickyNoteWindow : WpfWindow
         parent.Items.Add(item);
     }
 
-    private void AddFontColorItem(WpfMenuItem parent, string label, string color)
+    private void AddCustomFontColorItem(WpfMenuItem parent, int index)
     {
-        var item = new WpfMenuItem { Header = label };
+        if (index < 0 || index >= RecentCustomFontColors.Count)
+        {
+            return;
+        }
+
+        var color = RecentCustomFontColors[index];
+        var item = new WpfMenuItem
+        {
+            Header = "追加色 " + (index + 1) + "  " + color,
+            Icon = CreateColorMenuIcon(color),
+            ToolTip = "左クリックで適用 / 右クリックでこの追加色を変更",
+            StaysOpenOnClick = true
+        };
+
         item.Click += (_, _) =>
         {
             _note.FontColor = color;
             ApplyNoteTextStyle();
+            RenderCards();
+            MarkChanged();
+        };
+
+        item.PreviewMouseRightButtonDown += (_, e) =>
+        {
+            e.Handled = true;
+            ReplaceCustomFontColorSlot(index);
+        };
+
+        item.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            e.Handled = true;
+        };
+
+        parent.Items.Add(item);
+    }
+
+    private void ReplaceCustomFontColorSlot(int index)
+    {
+        if (index < 0 || index >= RecentCustomFontColors.Count)
+        {
+            return;
+        }
+
+        var oldColor = RecentCustomFontColors[index];
+        var picked = PickColor(oldColor);
+        if (picked is null)
+        {
+            return;
+        }
+
+        RecentCustomFontColors[index] = picked;
+
+        var normalized = RecentCustomFontColors
+            .Where(x => !string.IsNullOrWhiteSpace(x))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .Take(8)
+            .ToList();
+
+        RecentCustomFontColors.Clear();
+        RecentCustomFontColors.AddRange(normalized);
+        SaveRecentCustomFontColors();
+
+        _note.FontColor = picked;
+        ApplyNoteTextStyle();
+        RenderCards();
+        MarkChanged();
+        RefreshContextMenu();
+    }
+
+    private void AddFontColorItem(WpfMenuItem parent, string label, string color)
+    {
+        var item = new WpfMenuItem
+        {
+            Header = label,
+            Icon = CreateColorMenuIcon(color)
+        };
+        item.Click += (_, _) =>
+        {
+            _note.FontColor = color;
+            ApplyNoteTextStyle();
+            RenderCards();
             MarkChanged();
         };
         parent.Items.Add(item);
     }
 
+    private double GetBodyFontSize()
+    {
+        return _note.FontSize is >= 8 and <= 72 ? _note.FontSize : 15;
+    }
+
+    private string GetBodyFontColor()
+    {
+        return string.IsNullOrWhiteSpace(_note.FontColor) ? "#FF262219" : _note.FontColor;
+    }
+
+    private double GetTitleFontSize()
+    {
+        return _note.TitleFontSize is >= 8 and <= 86 ? _note.TitleFontSize : GetBodyFontSize() * 1.2;
+    }
+
+    private string GetTitleFontColor()
+    {
+        return string.IsNullOrWhiteSpace(_note.TitleFontColor) ? GetBodyFontColor() : _note.TitleFontColor;
+    }
+
+    private double GetCardFontSize()
+    {
+        return _note.CardFontSize is >= 8 and <= 56 ? _note.CardFontSize : Math.Max(11, GetBodyFontSize() * 0.92);
+    }
+
+    private string GetCardFontColor()
+    {
+        return string.IsNullOrWhiteSpace(_note.CardFontColor) ? GetBodyFontColor() : _note.CardFontColor;
+    }
+
     private void UpdateTimestampLabel()
     {
         var stamp = _note.UpdatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
-        if (_note.IsEditMode)
+        var fillMediaMode = HasFillMediaBlock();
+        var timestampSize = _note.TimestampFontSize is >= 7 and <= 36
+            ? _note.TimestampFontSize
+            : (_note.IsEditMode ? 13 : 9);
+        if (fillMediaMode)
         {
-            _timestampLabel.Text = "更新: " + stamp;
-            _timestampLabel.FontSize = 13;
-            _timestampLabel.FontWeight = FontWeights.SemiBold;
-            _timestampLabel.Opacity = 0.90;
-            _timestampLabel.Margin = new Thickness(2, 0, 2, 6);
+            timestampSize = Math.Min(timestampSize, 10);
         }
-        else
+
+        _timestampLabel.Text = _note.IsEditMode ? "更新: " + stamp : stamp;
+        _timestampLabel.FontSize = timestampSize;
+        _timestampLabel.FontWeight = _note.IsEditMode ? FontWeights.SemiBold : FontWeights.Normal;
+        _timestampLabel.Opacity = fillMediaMode ? 0.72 : _note.IsEditMode ? 1.0 : 0.82;
+        _timestampLabel.Margin = fillMediaMode ? new Thickness(1, 0, 1, 1) : _note.IsEditMode ? new Thickness(2, 0, 2, 6) : new Thickness(2, 0, 2, 2);
+        _timestampLabel.Foreground = MakeBrush(GetTimestampFontColor(), 255);
+
+        UpdateAlarmStatusLabel();
+    }
+
+    private string GetTimestampFontColor()
+    {
+        return string.IsNullOrWhiteSpace(_note.TimestampFontColor)
+            ? (string.IsNullOrWhiteSpace(_note.FontColor) ? "#FF262219" : _note.FontColor)
+            : _note.TimestampFontColor;
+    }
+
+    private void UpdateAlarmStatusLabel()
+    {
+        if (_alarmStatusLabel is null)
         {
-            _timestampLabel.Text = stamp;
-            _timestampLabel.FontSize = 9;
-            _timestampLabel.FontWeight = FontWeights.Normal;
-            _timestampLabel.Opacity = 0.48;
-            _timestampLabel.Margin = new Thickness(2, 0, 2, 2);
+            return;
         }
+
+        if (!_note.ReminderEnabled)
+        {
+            _alarmStatusLabel.Text = string.Empty;
+            _alarmStatusLabel.ToolTip = null;
+            _alarmStatusLabel.Visibility = WpfVisibility.Collapsed;
+            return;
+        }
+
+        var now = DateTime.Now;
+        var next = GetNextReminderAt(now);
+        var description = GetReminderDescription();
+        var shortStatus = next is null
+            ? "⏰ " + description
+            : "⏰ 次 " + next.Value.ToString("MM/dd HH:mm", CultureInfo.InvariantCulture);
+
+        _alarmStatusLabel.Visibility = WpfVisibility.Visible;
+        _alarmStatusLabel.Text = shortStatus;
+        _alarmStatusLabel.ToolTip = next is null
+            ? description
+            : description + " / 次 " + next.Value.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
+        _alarmStatusLabel.FontSize = _timestampLabel.FontSize;
+        _alarmStatusLabel.FontWeight = FontWeights.SemiBold;
+        _alarmStatusLabel.Foreground = next is not null && next.Value - now <= TimeSpan.FromMinutes(1) && next.Value >= now
+            ? MakeBrush("#FFFF4040", 255)
+            : MakeBrush(GetTimestampFontColor(), 255);
+    }
+
+    private string GetReminderDescription()
+    {
+        var mode = string.IsNullOrWhiteSpace(_note.ReminderMode) ? "OneTime" : _note.ReminderMode;
+        if (string.Equals(mode, "Daily", StringComparison.OrdinalIgnoreCase))
+        {
+            return "毎日 " + _note.ReminderDailyTime;
+        }
+
+        if (string.Equals(mode, "HourlyMinute", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"毎時{Math.Clamp(_note.ReminderHourlyMinute, 0, 59):00}分 {_note.ReminderActiveStartTime}-{_note.ReminderActiveEndTime}";
+        }
+
+        if (string.Equals(mode, "Timer", StringComparison.OrdinalIgnoreCase))
+        {
+            return $"{Math.Max(1, _note.ReminderTimerMinutes)}分タイマー";
+        }
+
+        return "ワンタイム";
+    }
+
+    private DateTime? GetNextReminderAt(DateTime now)
+    {
+        if (!_note.ReminderEnabled)
+        {
+            return null;
+        }
+
+        var mode = string.IsNullOrWhiteSpace(_note.ReminderMode) ? "OneTime" : _note.ReminderMode;
+        if (string.Equals(mode, "Daily", StringComparison.OrdinalIgnoreCase))
+        {
+            if (!TimeSpan.TryParse(_note.ReminderDailyTime, CultureInfo.InvariantCulture, out var dailyTime))
+            {
+                return null;
+            }
+
+            var next = now.Date + dailyTime;
+            return next >= now ? next : next.AddDays(1);
+        }
+
+        if (string.Equals(mode, "HourlyMinute", StringComparison.OrdinalIgnoreCase))
+        {
+            return GetNextHourlyMinuteReminderAt(now);
+        }
+
+        return _note.ReminderAt is DateTime at && at >= now ? at : null;
+    }
+
+    private DateTime? GetNextHourlyMinuteReminderAt(DateTime now)
+    {
+        var minute = Math.Clamp(_note.ReminderHourlyMinute, 0, 59);
+        if (!TimeSpan.TryParse(_note.ReminderActiveStartTime, CultureInfo.InvariantCulture, out var start))
+        {
+            start = new TimeSpan(9, 0, 0);
+        }
+
+        if (!TimeSpan.TryParse(_note.ReminderActiveEndTime, CultureInfo.InvariantCulture, out var end))
+        {
+            end = new TimeSpan(18, 0, 0);
+        }
+
+        var baseHour = now.Minute <= minute ? now.Hour : now.Hour + 1;
+        for (var i = 0; i < 48; i++)
+        {
+            var candidate = now.Date.AddHours(baseHour + i).AddMinutes(minute);
+            if (candidate < now)
+            {
+                continue;
+            }
+
+            if (IsTimeOfDayInsideRange(candidate.TimeOfDay, start, end))
+            {
+                return candidate;
+            }
+        }
+
+        return null;
     }
 
     private void OnEditorPreviewKeyDown(object sender, KeyEventArgs e)
@@ -676,7 +3332,14 @@ public sealed class StickyNoteWindow : WpfWindow
     private void SetEditMode(bool edit, bool focusEditor = true)
     {
         _note.IsEditMode = edit;
-        _viewer.Visibility = edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+        var fillMediaMode = !edit && HasFillMediaBlock();
+        _viewer.Visibility = fillMediaMode || edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+        _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _titleEditor.Text = _note.TitleText;
+        _titleViewer.Text = _note.TitleText;
+        _titleEditor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _titleViewer.Visibility = !fillMediaMode && !edit && !string.IsNullOrWhiteSpace(_note.TitleText) ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _viewer.Visibility = fillMediaMode ? WpfVisibility.Collapsed : edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
         _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
         _modeLabel.Text = edit ? "EDIT  /  Enterで終了・Shift+Enterで改行" : "VIEW";
         _modeLabel.Opacity = edit ? 0.95 : 0.0;
@@ -695,19 +3358,31 @@ public sealed class StickyNoteWindow : WpfWindow
     private void UpdateVisualMode()
     {
         var edit = _note.IsEditMode;
+        var fillMediaMode = HasFillMediaBlock();
+        var selectedForResize = edit || _isSelectedForResize;
 
         _header.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _resizeGrip.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _textRow.Height = edit ? new GridLength(1, GridUnitType.Star) : GridLength.Auto;
-        _cardsRow.Height = GridLength.Auto;
-        ResizeMode = edit ? WpfResizeMode.CanResizeWithGrip : WpfResizeMode.NoResize;
+        _resizeGrip.Visibility = selectedForResize ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        ApplyTextMediaRows(edit, fillMediaMode);
+        ResizeMode = selectedForResize ? WpfResizeMode.CanResizeWithGrip : WpfResizeMode.NoResize;
 
-        _root.BorderThickness = edit ? new Thickness(2) : new Thickness(0);
+        _root.BorderThickness = fillMediaMode ? new Thickness(1) : selectedForResize ? new Thickness(2) : new Thickness(0);
         _root.BorderBrush = edit
             ? new SolidColorBrush(WpfColor.FromArgb(210, 92, 82, 255))
-            : WpfBrushes.Transparent;
-        _root.Padding = edit ? new Thickness(8) : new Thickness(10);
-        _root.Background = MakeBrush(_note.Color, edit ? (byte)245 : (byte)185);
+            : selectedForResize
+                ? new SolidColorBrush(WpfColor.FromArgb(150, 92, 132, 255))
+                : WpfBrushes.Transparent;
+        _root.Padding = fillMediaMode ? new Thickness(2) : edit ? new Thickness(8) : selectedForResize ? new Thickness(8) : new Thickness(10);
+        var panelOpacity = Math.Clamp(_note.PanelOpacity <= 0 ? 1.0 : _note.PanelOpacity, 0.20, 1.0);
+        var visualColor = LightenForTransparency(_note.Color, 1.0 - panelOpacity);
+        var alpha = (byte)Math.Clamp((edit ? 245 : 225) * (0.62 + panelOpacity * 0.38), 120, 255);
+        _root.Background = MakeBrush(visualColor, alpha);
+        _root.Opacity = 1.0;
+        _titleEditor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _titleViewer.Visibility = !fillMediaMode && !edit && !string.IsNullOrWhiteSpace(_note.TitleText) ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _viewer.Visibility = fillMediaMode ? WpfVisibility.Collapsed : edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+        _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _alarmButton.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
         _root.Effect = edit
             ? new DropShadowEffect
             {
@@ -718,11 +3393,123 @@ public sealed class StickyNoteWindow : WpfWindow
             }
             : null;
 
-        _cardsPanel.Margin = edit ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
-        _cardsScroller.MaxHeight = edit ? 180 : EstimateCardsHeight() + 20;
-        _cardsScroller.VerticalScrollBarVisibility = edit ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+        _cardsPanel.Margin = fillMediaMode ? new Thickness(0) : edit ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
+        UpdateCardsScrollerSizing(edit, fillMediaMode);
+        UpdateAlarmStatusLabel();
         RenderCards();
         AdjustViewHeightToMedia();
+    }
+
+    private bool HasSavedEditPanelSplit()
+    {
+        return _note.EditTextAreaHeight >= 24 && _note.EditMediaAreaHeight >= 24;
+    }
+
+    private bool ShouldUseSavedDisplaySplit(bool fillMediaMode)
+    {
+        return !fillMediaMode && !_note.IsEditMode && _note.Blocks.Count > 0 && _note.IsUserSized && HasSavedEditPanelSplit();
+    }
+
+    private void ApplyTextMediaRows(bool edit, bool fillMediaMode)
+    {
+        var hasMedia = _note.Blocks.Count > 0;
+        var canSplit = hasMedia && !fillMediaMode;
+        var useSavedSplit = HasSavedEditPanelSplit();
+        var useDisplaySplit = !edit && canSplit && _note.IsUserSized && useSavedSplit;
+
+        _splitterRow.Height = edit && canSplit ? new GridLength(8) : new GridLength(0);
+        _editPanelSplitter.Visibility = edit && canSplit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+
+        if (fillMediaMode)
+        {
+            _textRow.MinHeight = 0;
+            _cardsRow.MinHeight = 0;
+            _textRow.Height = new GridLength(0);
+            _cardsRow.Height = new GridLength(1, GridUnitType.Star);
+            return;
+        }
+
+        _textRow.MinHeight = edit || useDisplaySplit ? 44 : 0;
+        _cardsRow.MinHeight = canSplit && (edit || useDisplaySplit) ? 44 : 0;
+
+        if (edit)
+        {
+            if (canSplit)
+            {
+                if (useSavedSplit)
+                {
+                    _textRow.Height = new GridLength(Math.Max(1, _note.EditTextAreaHeight), GridUnitType.Star);
+                    _cardsRow.Height = new GridLength(Math.Max(1, _note.EditMediaAreaHeight), GridUnitType.Star);
+                }
+                else
+                {
+                    _textRow.Height = new GridLength(1.0, GridUnitType.Star);
+                    _cardsRow.Height = new GridLength(0.42, GridUnitType.Star);
+                }
+            }
+            else
+            {
+                _textRow.Height = new GridLength(1, GridUnitType.Star);
+                _cardsRow.Height = new GridLength(0);
+            }
+            return;
+        }
+
+        if (useDisplaySplit)
+        {
+            _textRow.Height = new GridLength(Math.Max(1, _note.EditTextAreaHeight), GridUnitType.Star);
+            _cardsRow.Height = new GridLength(Math.Max(1, _note.EditMediaAreaHeight), GridUnitType.Star);
+            return;
+        }
+
+        _textRow.Height = GridLength.Auto;
+        _cardsRow.Height = GridLength.Auto;
+    }
+
+    private void UpdateCardsScrollerSizing(bool edit, bool fillMediaMode)
+    {
+        if (fillMediaMode)
+        {
+            _cardsScroller.MaxHeight = Math.Max(160, (ActualHeight > 0 ? ActualHeight : _note.Height) - 24);
+            _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            return;
+        }
+
+        if (edit)
+        {
+            _cardsScroller.MaxHeight = double.PositiveInfinity;
+            _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            return;
+        }
+
+        if (ShouldUseSavedDisplaySplit(fillMediaMode))
+        {
+            _cardsScroller.MaxHeight = double.PositiveInfinity;
+            _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            return;
+        }
+
+        _cardsScroller.MaxHeight = EstimateCardsHeight() + 20;
+        _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+    }
+
+    private void CaptureEditPanelSplitFromActuals()
+    {
+        if (!_note.IsEditMode || _note.Blocks.Count == 0 || HasFillMediaBlock())
+        {
+            return;
+        }
+
+        var textHeight = _textRow.ActualHeight;
+        var mediaHeight = _cardsRow.ActualHeight;
+        if (textHeight < 24 || mediaHeight < 24)
+        {
+            return;
+        }
+
+        _note.EditTextAreaHeight = Math.Round(textHeight, 1);
+        _note.EditMediaAreaHeight = Math.Round(mediaHeight, 1);
+        _note.IsUserSized = true;
     }
 
     private void ApplyNoteTextStyle()
@@ -735,17 +3522,56 @@ public sealed class StickyNoteWindow : WpfWindow
         {
             _viewer.FontFamily = new FontFamily(fontFamily);
             _editor.FontFamily = new FontFamily(fontFamily);
+            _titleViewer.FontFamily = new FontFamily(fontFamily);
+            _titleEditor.FontFamily = new FontFamily(fontFamily);
         }
         catch
         {
             _viewer.FontFamily = new FontFamily("Yu Gothic UI");
             _editor.FontFamily = new FontFamily("Yu Gothic UI");
+            _titleViewer.FontFamily = new FontFamily("Yu Gothic UI");
+            _titleEditor.FontFamily = new FontFamily("Yu Gothic UI");
         }
+
+        var titleSize = GetTitleFontSize();
+        var titleColor = GetTitleFontColor();
 
         _viewer.FontSize = fontSize;
         _editor.FontSize = fontSize;
+        _titleViewer.FontSize = titleSize;
+        _titleEditor.FontSize = titleSize;
         _viewer.Foreground = MakeBrush(fontColor, 255);
         _editor.Foreground = MakeBrush(fontColor, 255);
+        _titleViewer.Foreground = MakeBrush(titleColor, 255);
+        _titleEditor.Foreground = MakeBrush(titleColor, 255);
+        _timestampLabel.Foreground = MakeBrush(GetTimestampFontColor(), 255);
+        _alarmStatusLabel.Foreground = MakeBrush(GetTimestampFontColor(), 255);
+        _modeLabel.Foreground = MakeBrush(fontColor, 255);
+    }
+
+    private void OnPreviewDragOver(object sender, WpfDragEventArgs e)
+    {
+        OnDragOver(sender, e);
+    }
+
+    private void OnPreviewDrop(object sender, WpfDragEventArgs e)
+    {
+        var wasEditMode = _note.IsEditMode;
+        var added = ProcessDropData(e);
+
+        if (added)
+        {
+            RenderCards();
+            MarkChanged();
+
+            if (wasEditMode)
+            {
+                FlushToModel();
+                SetEditMode(false, focusEditor: false);
+            }
+
+            e.Handled = true;
+        }
     }
 
     private void OnDragOver(object sender, WpfDragEventArgs e)
@@ -763,10 +3589,21 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void OnDrop(object sender, WpfDragEventArgs e)
     {
+        var added = ProcessDropData(e);
+
+        if (added)
+        {
+            RenderCards();
+            MarkChanged();
+            e.Handled = true;
+        }
+    }
+
+    private bool ProcessDropData(WpfDragEventArgs e)
+    {
         if (_suppressInternalMediaDrop)
         {
-            e.Handled = true;
-            return;
+            return false;
         }
 
         var added = false;
@@ -792,11 +3629,7 @@ public sealed class StickyNoteWindow : WpfWindow
             }
         }
 
-        if (added)
-        {
-            RenderCards();
-            MarkChanged();
-        }
+        return added;
     }
 
     private void PasteFromClipboard()
@@ -870,16 +3703,15 @@ public sealed class StickyNoteWindow : WpfWindow
         if (Uri.TryCreate(text, UriKind.Absolute, out var uri) &&
             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeFile))
         {
-            if (uri.IsFile && File.Exists(uri.LocalPath))
+            _note.Blocks.Add(new NoteBlock
             {
-                var storedPath = CopyMediaSafely(uri.LocalPath);
-                _note.Blocks.Add(CreateBlockFromFile(storedPath, uri.LocalPath));
-            }
-            else
-            {
-                _note.Blocks.Add(new NoteBlock { Type = NoteBlockType.Url, Source = text, Title = text });
-            }
+                Type = NoteBlockType.Url,
+                Source = text,
+                OriginalSource = text,
+                Title = text
+            });
 
+            _ = RefreshUrlThumbnailAsync(_note.Blocks.Last(), force: false);
             return true;
         }
 
@@ -927,12 +3759,15 @@ public sealed class StickyNoteWindow : WpfWindow
     private void RenderCards()
     {
         _cardsPanel.Children.Clear();
-        _cardsPanel.Margin = _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
-        _cardsScroller.MaxHeight = _note.IsEditMode ? 180 : EstimateCardsHeight() + 20;
-        _cardsScroller.VerticalScrollBarVisibility = _note.IsEditMode ? ScrollBarVisibility.Auto : ScrollBarVisibility.Disabled;
+        var fillMediaMode = HasFillMediaBlock();
+        ApplyTextMediaRows(_note.IsEditMode, fillMediaMode);
+        _cardsPanel.Margin = fillMediaMode ? new Thickness(0) : _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
+        UpdateCardsScrollerSizing(_note.IsEditMode, fillMediaMode);
 
         foreach (var block in _note.Blocks.ToList())
         {
+            // URLは付箋内WebView2表示を標準にしたため、自動サムネイル取得は行わない。
+            // ここで隠しWebView2キャプチャを走らせると msedgewebview2 プロセスが増えやすい。
             _cardsPanel.Children.Add(BuildCard(block));
         }
 
@@ -957,28 +3792,76 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private double EstimateBlockHeight(NoteBlock block)
     {
-        var inline = _inlinePreviewBlockId == block.Id;
-        return block.Type switch
-        {
-            NoteBlockType.Image => 258,
-            NoteBlockType.Video => inline ? 268 : 214,
-            NoteBlockType.Audio => inline ? 240 : 202,
-            NoteBlockType.Url => 68,
-            NoteBlockType.File => 68,
-            _ => 68
-        };
+        return GetBlockMediaHeight(block, GetDefaultMediaHeight(block)) + 56;
     }
 
     private double EstimateTextHeight()
     {
         if (string.IsNullOrWhiteSpace(_note.Text))
         {
-            return 8;
+            return 0;
         }
 
-        var lines = _note.Text.Replace("\r\n", "\n").Split('\n').Length;
         var size = _note.FontSize is >= 8 and <= 72 ? _note.FontSize : 15;
-        return Math.Min(260, Math.Max(26, lines * size * 1.45 + 12));
+        var width = EstimateTextMeasureWidth();
+        return MeasureWrappedTextHeight(_note.Text, size, width) + 14;
+    }
+
+    private double EstimateTitleHeight()
+    {
+        if (string.IsNullOrWhiteSpace(_note.TitleText))
+        {
+            return 0;
+        }
+
+        var size = _note.FontSize is >= 8 and <= 72 ? _note.FontSize : 15;
+        var width = EstimateTextMeasureWidth();
+        return MeasureWrappedTextHeight(_note.TitleText, size * 1.2, width) + 10;
+    }
+
+    private double EstimateTextMeasureWidth()
+    {
+        var width = ActualWidth > 0 ? ActualWidth : _note.Width;
+        return Math.Max(120, width - 44);
+    }
+
+    private double MeasureWrappedTextHeight(string text, double fontSize, double maxWidth)
+    {
+        try
+        {
+            var dpi = VisualTreeHelper.GetDpi(this).PixelsPerDip;
+            var fontFamily = string.IsNullOrWhiteSpace(_note.FontFamily) ? "Yu Gothic UI" : _note.FontFamily;
+            var typeface = new Typeface(
+                new FontFamily(fontFamily),
+                FontStyles.Normal,
+                FontWeights.Normal,
+                FontStretches.Normal);
+
+            var formatted = new FormattedText(
+                text,
+                CultureInfo.CurrentCulture,
+                FlowDirection.LeftToRight,
+                typeface,
+                fontSize,
+                WpfBrushes.Black,
+                dpi)
+            {
+                MaxTextWidth = maxWidth,
+                Trimming = TextTrimming.None
+            };
+
+            return formatted.Height;
+        }
+        catch
+        {
+            var lines = text.Replace("\r\n", "\n").Split('\n').Length;
+            var approxCharsPerLine = Math.Max(8, (int)(maxWidth / Math.Max(8, fontSize * 0.7)));
+            var wrappedLines = text
+                .Replace("\r\n", "\n")
+                .Split('\n')
+                .Sum(line => Math.Max(1, (int)Math.Ceiling(line.Length / (double)approxCharsPerLine)));
+            return Math.Max(lines, wrappedLines) * fontSize * 1.55;
+        }
     }
 
     private void AdjustViewHeightToMedia()
@@ -988,10 +3871,20 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
-        var target = 26 + EstimateTextHeight() + EstimateCardsHeight() + 42;
+        if (_note.IsUserSized)
+        {
+            return;
+        }
+
+        var fillMediaMode = HasFillMediaBlock();
+        var titleHeight = fillMediaMode ? 0 : EstimateTitleHeight();
+        var textHeight = fillMediaMode ? 0 : EstimateTextHeight();
+        var target = fillMediaMode
+            ? 18 + EstimateCardsHeight() + 4
+            : 32 + titleHeight + textHeight + EstimateCardsHeight() + 38;
         if (_note.Blocks.Count == 0)
         {
-            target = Math.Max(160, target + 70);
+            target = Math.Max(120, target + 10);
         }
 
         var maxHeight = Math.Max(240, SystemParameters.WorkArea.Height - 80);
@@ -999,7 +3892,15 @@ public sealed class StickyNoteWindow : WpfWindow
 
         if (Math.Abs(Height - target) > 8)
         {
-            Height = target;
+            _isAutoAdjustingSize = true;
+            try
+            {
+                Height = target;
+            }
+            finally
+            {
+                _isAutoAdjustingSize = false;
+            }
         }
     }
 
@@ -1053,17 +3954,258 @@ public sealed class StickyNoteWindow : WpfWindow
         return path;
     }
 
+    private double GetMediaPreviewWidth()
+    {
+        var available = ActualWidth > 0 ? ActualWidth - 72 : _note.Width - 72;
+        return Math.Max(180, Math.Min(360, available));
+    }
+
+    private double GetMaxMediaWidth()
+    {
+        var available = ActualWidth > 0 ? ActualWidth - 72 : _note.Width - 72;
+        return Math.Max(180, available);
+    }
+
+    private double GetFillMediaWidth()
+    {
+        // 付箋内全表示では、通常カード用の -72px 余白を使わず、外枠2pt + 内枠1pt程度だけ残す。
+        var available = ActualWidth > 0 ? ActualWidth - 8 : _note.Width - 8;
+        return Math.Max(180, available);
+    }
+
+    private double GetBlockMediaWidth(NoteBlock block)
+    {
+        var max = GetMaxMediaWidth();
+        if (block.MediaFillNote)
+        {
+            return GetFillMediaWidth();
+        }
+
+        return block.MediaWidth > 0
+            ? Math.Clamp(block.MediaWidth, 120, max)
+            : GetMediaPreviewWidth();
+    }
+
+    private double GetBlockMediaHeight(NoteBlock block, double defaultHeight)
+    {
+        if (block.MediaFillNote)
+        {
+            var available = ActualHeight > 0 ? ActualHeight - 26 : _note.Height - 26;
+            return Math.Max(160, available);
+        }
+
+        return block.MediaHeight > 0
+            ? Math.Clamp(block.MediaHeight, 70, 1200)
+            : defaultHeight;
+    }
+
+    private void SetMediaPreset(NoteBlock block, double widthRatio, double heightRatio)
+    {
+        block.MediaFillNote = false;
+        block.MediaWidth = Math.Max(120, GetMaxMediaWidth() * widthRatio);
+        block.MediaHeight = Math.Max(70, GetDefaultMediaHeight(block) * heightRatio);
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void GrowMediaSize(NoteBlock block, double delta)
+    {
+        block.MediaFillNote = false;
+        var currentWidth = GetBlockMediaWidth(block);
+        var currentHeight = GetBlockMediaHeight(block, GetDefaultMediaHeight(block));
+        block.MediaWidth = Math.Clamp(currentWidth + delta, 120, GetMaxMediaWidth());
+        block.MediaHeight = Math.Clamp(currentHeight + delta * 0.58, 70, 1200);
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void GrowMediaWidth(NoteBlock block, double delta)
+    {
+        block.MediaFillNote = false;
+        var currentWidth = GetBlockMediaWidth(block);
+        block.MediaWidth = Math.Round(Math.Clamp(currentWidth + delta, 120, GetMaxMediaWidth()), 1);
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void ResetMediaWidth(NoteBlock block)
+    {
+        block.MediaFillNote = false;
+        block.MediaWidth = 0;
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void GrowMediaHeight(NoteBlock block, double delta)
+    {
+        block.MediaFillNote = false;
+        var currentHeight = GetBlockMediaHeight(block, GetDefaultMediaHeight(block));
+        block.MediaHeight = Math.Round(Math.Clamp(currentHeight + delta, 70, 1200), 1);
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void ResetMediaHeight(NoteBlock block)
+    {
+        block.MediaFillNote = false;
+        block.MediaHeight = 0;
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private void ResetMediaSize(NoteBlock block)
+    {
+        block.MediaFillNote = false;
+        block.MediaWidth = 0;
+        block.MediaHeight = 0;
+        ResetMediaViewport(block);
+        RenderCards();
+        CaptureEditPanelSplitFromActuals();
+        MarkChanged();
+    }
+
+    private double GetDefaultMediaHeight(NoteBlock block)
+    {
+        var inline = block.Type == NoteBlockType.Url || _inlinePreviewBlockId == block.Id;
+        return block.Type switch
+        {
+            NoteBlockType.Image => 220,
+            NoteBlockType.Video => inline ? 205 : 150,
+            NoteBlockType.Audio => inline ? 170 : 132,
+            NoteBlockType.Url => inline ? 260 : 150,
+            NoteBlockType.File => 82,
+            _ => 100
+        };
+    }
+
+    private bool HasFillMediaBlock()
+    {
+        return !_note.IsEditMode && _note.Blocks.Any(x => x.MediaFillNote && IsResizableMedia(x));
+    }
+
+    private NoteBlock? GetPrimaryFillMediaBlock()
+    {
+        return _note.Blocks.FirstOrDefault(x => x.MediaFillNote && IsResizableMedia(x));
+    }
+
+    private UIElement CreateMediaModeBadge(NoteBlock block)
+    {
+        var labels = new List<string>();
+
+        if (block.MediaFillNote)
+        {
+            labels.Add("付箋内全表示");
+        }
+        else
+        {
+            labels.Add("通常表示");
+        }
+
+        if (block.MediaZoom is > 1.01 or < 0.99)
+        {
+            labels.Add($"表示 {block.MediaZoom:0.0}x");
+        }
+
+        if (block.Type == NoteBlockType.Url)
+        {
+            if (block.BrowserLoopEnabled)
+            {
+                labels.Add("ループ表示");
+            }
+
+            if (block.BrowserRefreshMinutes > 0)
+            {
+                labels.Add($"定期更新 {block.BrowserRefreshMinutes}分");
+            }
+
+            if (block.BrowserShowTimer)
+            {
+                var stamp = block.BrowserLastRefreshAt is DateTime last
+                    ? last.ToString("HH:mm", CultureInfo.InvariantCulture)
+                    : "--:--";
+                labels.Add("タイマー表示 " + stamp);
+            }
+        }
+
+        var compact = block.MediaFillNote;
+        return new Border
+        {
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = compact ? new Thickness(0, 2, 2, 0) : new Thickness(0, 5, 5, 0),
+            CornerRadius = new CornerRadius(compact ? 9 : 12),
+            Background = new SolidColorBrush(WpfColor.FromArgb(205, 20, 20, 20)),
+            Padding = compact ? new Thickness(5, 1, 5, 1) : new Thickness(8, 2, 8, 2),
+            Child = new TextBlock
+            {
+                Text = "▣ " + string.Join(" / ", labels),
+                FontSize = compact ? 9 : 10,
+                Foreground = WpfBrushes.White,
+                TextWrapping = TextWrapping.NoWrap
+            }
+        };
+    }
+
+    private WpfButton CreateBlockMenuButton(NoteBlock block)
+    {
+        var button = new WpfButton
+        {
+            Content = "☰",
+            Width = 30,
+            Height = 24,
+            Padding = new Thickness(0),
+            FontSize = 14,
+            FontWeight = FontWeights.SemiBold,
+            ToolTip = "メニュー",
+            Background = new SolidColorBrush(WpfColor.FromArgb(210, 24, 24, 28)),
+            Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(190, 230, 230, 235)),
+            BorderThickness = new Thickness(1),
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = new Thickness(0, 4, 4, 0),
+            Focusable = false
+        };
+
+        button.Click += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(block);
+            e.Handled = true;
+        };
+
+        button.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(block);
+            e.Handled = true;
+        };
+        button.PreviewMouseRightButtonDown += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(block);
+            e.Handled = true;
+        };
+
+        return button;
+    }
+
     private UIElement BuildCard(NoteBlock block)
     {
+        var compactFill = block.MediaFillNote && !_note.IsEditMode;
         var border = new Border
         {
-            Margin = _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 2, 0, 0),
-            Padding = _note.IsEditMode ? new Thickness(7) : new Thickness(6),
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
+            Margin = compactFill ? new Thickness(0) : _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 2, 0, 0),
+            Padding = compactFill ? new Thickness(0) : _note.IsEditMode ? new Thickness(7) : new Thickness(6),
+            CornerRadius = compactFill ? new CornerRadius(1) : new CornerRadius(6),
+            BorderThickness = compactFill ? new Thickness(0) : new Thickness(1),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(70, 60, 50, 30)),
-            Background = new SolidColorBrush(WpfColor.FromArgb(_note.IsEditMode ? (byte)72 : (byte)52, 255, 255, 255)),
-            ContextMenu = BuildBlockContextMenu(block),
+            Background = compactFill
+                ? WpfBrushes.Transparent
+                : new SolidColorBrush(WpfColor.FromArgb(_note.IsEditMode ? (byte)72 : (byte)52, 255, 255, 255)),
             Tag = block.Id
         };
 
@@ -1077,48 +4219,147 @@ public sealed class StickyNoteWindow : WpfWindow
             title = Path.GetFileName(block.OriginalSource);
         }
 
+        var cardForeground = MakeBrush(GetCardFontColor(), 255);
+        var cardFontSize = GetCardFontSize();
         var textPanel = new StackPanel { Orientation = WpfOrientation.Vertical };
-        textPanel.Children.Add(new TextBlock
+        if (!compactFill)
         {
-            Text = title,
-            FontWeight = FontWeights.SemiBold,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Foreground = new SolidColorBrush(WpfColor.FromRgb(35, 30, 22))
-        });
-        textPanel.Children.Add(new TextBlock
-        {
-            Text = displaySource,
-            FontSize = 10,
-            Opacity = 0.7,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            Foreground = new SolidColorBrush(WpfColor.FromRgb(35, 30, 22)),
-            Margin = new Thickness(0, 0, 0, 2)
-        });
+            textPanel.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = cardFontSize,
+                FontWeight = FontWeights.SemiBold,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Foreground = cardForeground
+            });
+            textPanel.Children.Add(new TextBlock
+            {
+                Text = displaySource,
+                FontSize = Math.Max(8, cardFontSize - 2),
+                Opacity = 0.7,
+                TextTrimming = TextTrimming.CharacterEllipsis,
+                Foreground = cardForeground,
+                Margin = new Thickness(0, 0, 0, 2)
+            });
+        }
 
-        var inline = _inlinePreviewBlockId == block.Id;
+        var heavyInlineUrl = block.Type == NoteBlockType.Url && IsHeavyInlineBrowserUrl(block.Source);
+        if (block.Type == NoteBlockType.Url)
+        {
+            if (heavyInlineUrl)
+            {
+                block.BrowserThumbnailMode = true;
+                block.BrowserInlineMode = false;
+                StopInlineBrowserForBlock(block.Id);
+            }
+            else
+            {
+                block.BrowserThumbnailMode = false;
+                block.BrowserInlineMode = true;
+                _inlinePreviewBlockId = block.Id;
+            }
+        }
+
+        var inline = block.Type == NoteBlockType.Url ? !heavyInlineUrl : _inlinePreviewBlockId == block.Id;
+        FrameworkElement? mediaPreviewElement = null;
+        double mediaPreviewHeightOffset = 0.0;
 
         if (block.Type == NoteBlockType.Image && File.Exists(block.Source))
         {
-            var image = CreateImageCardPreview(block.Source);
+            var image = CreateImageCardPreview(block, GetBlockMediaWidth(block), GetBlockMediaHeight(block, 220));
             if (image is not null)
             {
                 textPanel.Children.Add(image);
+                mediaPreviewElement = image as FrameworkElement;
             }
         }
         else if (block.Type == NoteBlockType.Video)
         {
-            textPanel.Children.Add(CreateVideoCardPreview(block.Source, inline));
+            var video = CreateVideoCardPreview(block, inline, GetBlockMediaWidth(block), GetBlockMediaHeight(block, inline ? 205 : 150));
+            textPanel.Children.Add(video);
+            mediaPreviewElement = video as FrameworkElement;
         }
         else if (block.Type == NoteBlockType.Audio)
         {
-            textPanel.Children.Add(CreateAudioCardPreview(block.Source, inline));
+            var audio = CreateAudioCardPreview(block, inline, GetBlockMediaWidth(block), GetBlockMediaHeight(block, inline ? 170 : 132));
+            textPanel.Children.Add(audio);
+            mediaPreviewElement = audio as FrameworkElement;
+        }
+        else if (block.Type == NoteBlockType.Url)
+        {
+            var urlWidth = GetBlockMediaWidth(block);
+            var requestedUrlHeight = GetBlockMediaHeight(block, inline ? 260 : 150);
+            var urlHeight = requestedUrlHeight;
+
+            if (heavyInlineUrl)
+            {
+                var heavy = CreateHeavyUrlPlaceholder(block, urlWidth, Math.Max(110, urlHeight));
+                textPanel.Children.Add(heavy);
+                mediaPreviewElement = heavy as FrameworkElement;
+            }
+            else
+            {
+                if (inline)
+                {
+                    var addressBar = CreateInlineBrowserAddressBar(block);
+                    if (addressBar is FrameworkElement addressBarElement)
+                    {
+                        addressBarElement.Margin = compactFill ? new Thickness(0, 0, 0, 1) : new Thickness(0, 2, 0, 2);
+                    }
+
+                    textPanel.Children.Add(addressBar);
+                    var addressReserve = (block.MediaFillNote ? 28 : 34) + 2;
+                    urlHeight = Math.Max(80, requestedUrlHeight - addressReserve);
+                    mediaPreviewHeightOffset = requestedUrlHeight - urlHeight;
+                }
+
+                var urlPreview = CreateUrlCardPreview(block, urlWidth, urlHeight, GetCardFontColor(), GetCardFontSize(), inline);
+                textPanel.Children.Add(urlPreview);
+                mediaPreviewElement = urlPreview as FrameworkElement;
+            }
+        }
+        else if (block.Type == NoteBlockType.File)
+        {
+            textPanel.Children.Add(CreateFileCardPreview(block.Source, GetMediaPreviewWidth(), GetCardFontColor(), GetCardFontSize()));
+        }
+
+        if (ShouldShowMediaSizeResizeGrip(block, mediaPreviewElement))
+        {
+            textPanel.Children.Add(CreateMediaWidthResizeGrip(block, mediaPreviewElement!));
+        }
+
+        if (ShouldShowMediaHeightResizeGrip(block, mediaPreviewElement))
+        {
+            textPanel.Children.Add(CreateMediaHeightResizeGrip(block, mediaPreviewElement!, mediaPreviewHeightOffset));
         }
 
         Grid.SetColumn(textPanel, 0);
         grid.Children.Add(textPanel);
 
+        border.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            try
+            {
+                ShowBlockContextMenuWinForms(block);
+                e.Handled = true;
+            }
+            catch
+            {
+                // 右クリックメニュー生成失敗でアプリを落とさない。
+            }
+        };
+
         border.PreviewMouseLeftButtonDown += (_, e) =>
         {
+            if (e.ClickCount >= 2)
+            {
+                OpenBlockWithDefaultApp(block);
+                _dragMoved = false;
+                _dragBlock = null;
+                e.Handled = true;
+                return;
+            }
+
             _dragStart = e.GetPosition(this);
             _dragBlock = block;
             _dragMoved = false;
@@ -1126,7 +4367,7 @@ public sealed class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseMove += (_, e) =>
         {
-            if (_dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
+            if (_isMediaHeightResizing || _isMediaWidthResizing || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
             {
                 return;
             }
@@ -1148,6 +4389,12 @@ public sealed class StickyNoteWindow : WpfWindow
 
         border.MouseLeftButtonUp += (_, e) =>
         {
+            if (_isMediaHeightResizing || _isMediaWidthResizing)
+            {
+                e.Handled = true;
+                return;
+            }
+
             if (!_dragMoved)
             {
                 TryOpenPreview(block);
@@ -1158,8 +4405,230 @@ public sealed class StickyNoteWindow : WpfWindow
             _dragBlock = null;
         };
 
+        if (block.Type == NoteBlockType.Url)
+        {
+            var menuButton = CreateBlockMenuButton(block);
+            Panel.SetZIndex(menuButton, 100);
+            grid.Children.Add(menuButton);
+        }
+
         border.Child = grid;
         return border;
+    }
+
+    private bool ShouldShowMediaSizeResizeGrip(NoteBlock block, FrameworkElement? mediaPreviewElement)
+    {
+        return _note.IsEditMode &&
+               mediaPreviewElement is not null &&
+               !block.MediaFillNote &&
+               IsResizableMedia(block);
+    }
+
+    private bool ShouldShowMediaHeightResizeGrip(NoteBlock block, FrameworkElement? mediaPreviewElement)
+    {
+        return ShouldShowMediaSizeResizeGrip(block, mediaPreviewElement);
+    }
+
+    private UIElement CreateMediaWidthResizeGrip(NoteBlock block, FrameworkElement previewElement)
+    {
+        var grip = new Border
+        {
+            Width = 86,
+            Height = 10,
+            MinHeight = 10,
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            Margin = new Thickness(0, 5, 0, 0),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(WpfColor.FromArgb(125, 52, 72, 92)),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(130, 255, 255, 255)),
+            BorderThickness = new Thickness(1, 0, 1, 0),
+            Cursor = Cursors.SizeWE,
+            ToolTip = "メディアの横幅を左右にドラッグして調整"
+        };
+
+        grip.Child = new TextBlock
+        {
+            Text = "↔",
+            Foreground = new SolidColorBrush(WpfColor.FromArgb(210, 255, 255, 255)),
+            FontSize = 10,
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            IsHitTestVisible = false
+        };
+
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            _isMediaWidthResizing = true;
+            _isMediaHeightResizing = false;
+            _mediaHeightResizeBlock = null;
+            _mediaWidthResizeBlock = block;
+            _mediaWidthResizeStart = e.GetPosition(this);
+            _mediaWidthResizeStartWidth = GetBlockMediaWidth(block);
+            block.MediaFillNote = false;
+            if (block.MediaWidth <= 0)
+            {
+                block.MediaWidth = _mediaWidthResizeStartWidth;
+            }
+
+            _dragBlock = null;
+            _dragMoved = true;
+            grip.CaptureMouse();
+            e.Handled = true;
+        };
+
+        grip.MouseMove += (_, e) =>
+        {
+            if (!_isMediaWidthResizing || _mediaWidthResizeBlock != block)
+            {
+                return;
+            }
+
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                FinishMediaWidthResize(grip);
+                e.Handled = true;
+                return;
+            }
+
+            var current = e.GetPosition(this);
+            var dx = current.X - _mediaWidthResizeStart.X;
+            var newWidth = Math.Round(Math.Clamp(_mediaWidthResizeStartWidth + dx, 120, GetMaxMediaWidth()), 1);
+            block.MediaWidth = newWidth;
+
+            previewElement.Width = newWidth;
+            previewElement.MaxWidth = newWidth;
+            previewElement.InvalidateMeasure();
+            _cardsScroller.InvalidateMeasure();
+            _cardsPanel.InvalidateMeasure();
+            e.Handled = true;
+        };
+
+        grip.MouseLeftButtonUp += (_, e) =>
+        {
+            if (_isMediaWidthResizing && _mediaWidthResizeBlock == block)
+            {
+                FinishMediaWidthResize(grip);
+                e.Handled = true;
+            }
+        };
+
+        return grip;
+    }
+
+    private void FinishMediaWidthResize(UIElement captureElement)
+    {
+        if (!_isMediaWidthResizing)
+        {
+            return;
+        }
+
+        _isMediaWidthResizing = false;
+        _mediaWidthResizeBlock = null;
+        captureElement.ReleaseMouseCapture();
+        CaptureEditPanelSplitFromActuals();
+        RenderCards();
+        MarkChanged();
+    }
+
+    private UIElement CreateMediaHeightResizeGrip(NoteBlock block, FrameworkElement previewElement, double previewHeightOffset)
+    {
+        var grip = new Border
+        {
+            Height = 10,
+            MinHeight = 10,
+            Margin = new Thickness(0, 3, 0, 0),
+            CornerRadius = new CornerRadius(4),
+            Background = new SolidColorBrush(WpfColor.FromArgb(125, 72, 72, 78)),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(130, 255, 255, 255)),
+            BorderThickness = new Thickness(0, 1, 0, 1),
+            Cursor = Cursors.SizeNS,
+            ToolTip = "メディアの縦幅を上下にドラッグして調整"
+        };
+
+        grip.MouseLeftButtonDown += (_, e) =>
+        {
+            _isMediaHeightResizing = true;
+            _isMediaWidthResizing = false;
+            _mediaWidthResizeBlock = null;
+            _mediaHeightResizeBlock = block;
+            _mediaHeightResizeStart = e.GetPosition(this);
+            _mediaHeightResizeStartHeight = GetBlockMediaHeight(block, GetDefaultMediaHeight(block));
+            block.MediaFillNote = false;
+            if (block.MediaHeight <= 0)
+            {
+                block.MediaHeight = _mediaHeightResizeStartHeight;
+            }
+
+            _dragBlock = null;
+            _dragMoved = true;
+            grip.CaptureMouse();
+            e.Handled = true;
+        };
+
+        grip.MouseMove += (_, e) =>
+        {
+            if (!_isMediaHeightResizing || _mediaHeightResizeBlock != block)
+            {
+                return;
+            }
+
+            if (e.LeftButton != MouseButtonState.Pressed)
+            {
+                FinishMediaHeightResize(grip);
+                e.Handled = true;
+                return;
+            }
+
+            var current = e.GetPosition(this);
+            var dy = current.Y - _mediaHeightResizeStart.Y;
+            var newHeight = Math.Round(Math.Clamp(_mediaHeightResizeStartHeight + dy, 70, 1200), 1);
+            block.MediaHeight = newHeight;
+
+            var visualHeight = Math.Max(40, newHeight - previewHeightOffset);
+            previewElement.Height = visualHeight;
+            previewElement.MaxHeight = visualHeight;
+            previewElement.InvalidateMeasure();
+            _cardsScroller.InvalidateMeasure();
+            _cardsPanel.InvalidateMeasure();
+            e.Handled = true;
+        };
+
+        grip.MouseLeftButtonUp += (_, e) =>
+        {
+            if (_isMediaHeightResizing && _mediaHeightResizeBlock == block)
+            {
+                FinishMediaHeightResize(grip);
+                e.Handled = true;
+            }
+        };
+
+        return grip;
+    }
+
+    private void FinishMediaHeightResize(UIElement captureElement)
+    {
+        if (!_isMediaHeightResizing)
+        {
+            return;
+        }
+
+        _isMediaHeightResizing = false;
+        _mediaHeightResizeBlock = null;
+        captureElement.ReleaseMouseCapture();
+        CaptureEditPanelSplitFromActuals();
+        RenderCards();
+        MarkChanged();
+    }
+
+    private void OpenBlockWithDefaultApp(NoteBlock block)
+    {
+        var target = GetPreferredExistingSource(block);
+        if (string.IsNullOrWhiteSpace(target))
+        {
+            return;
+        }
+
+        OpenSource(target);
     }
 
     private void StartMediaDrag(UIElement dragSource, NoteBlock block)
@@ -1194,6 +4663,72 @@ public sealed class StickyNoteWindow : WpfWindow
         var preview = new WpfMenuItem { Header = "プレビュー/開く" };
         preview.Click += (_, _) => TryOpenPreview(block);
         menu.Items.Add(preview);
+
+        if (block.Type == NoteBlockType.Url)
+        {
+            var copyCurrent = new WpfMenuItem
+            {
+                Header = "現在表示を新規付箋へコピー"
+            };
+            copyCurrent.Click += (_, _) => _ = CopyCurrentBrowserViewToNewNoteAsync(block);
+            menu.Items.Add(copyCurrent);
+        }
+
+        if (IsResizableMedia(block))
+        {
+            AddMediaDisplayMenu(menu, block);
+            menu.Items.Add(new WpfSeparator());
+        }
+
+        if (block.Type == NoteBlockType.Url)
+        {
+            var refreshNow = new WpfMenuItem { Header = "ブラウザを更新" };
+            refreshNow.Click += (_, _) => ReloadInlineBrowser(block);
+            menu.Items.Add(refreshNow);
+
+            var setDisplayedUrl = new WpfMenuItem { Header = "表示されたURLを設定" };
+            setDisplayedUrl.Click += (_, _) => SetBlockUrlToCurrentBrowser(block);
+            menu.Items.Add(setDisplayedUrl);
+
+            var refresh = new WpfMenuItem
+            {
+                Header = block.BrowserRefreshMinutes > 0
+                    ? $"ブラウザ内定期更新: {block.BrowserRefreshMinutes}分"
+                    : "ブラウザ内定期更新..."
+            };
+            refresh.Click += (_, _) => OpenBrowserRefreshSettings(block);
+            menu.Items.Add(refresh);
+
+            var timer = new WpfMenuItem
+            {
+                Header = "ブラウザ内タイマー表示",
+                IsCheckable = true,
+                IsChecked = block.BrowserShowTimer
+            };
+            timer.Click += (_, _) =>
+            {
+                block.BrowserShowTimer = !block.BrowserShowTimer;
+                RenderCards();
+                MarkChanged();
+            };
+            menu.Items.Add(timer);
+
+            var loop = new WpfMenuItem
+            {
+                Header = "ループ表示",
+                IsCheckable = true,
+                IsChecked = block.BrowserLoopEnabled
+            };
+            loop.Click += (_, _) =>
+            {
+                block.BrowserLoopEnabled = !block.BrowserLoopEnabled;
+                RenderCards();
+                MarkChanged();
+            };
+            menu.Items.Add(loop);
+
+            menu.Items.Add(new WpfSeparator());
+        }
 
         var copyMedia = new WpfMenuItem { Header = "メディアをクリップボードへコピー" };
         copyMedia.Click += (_, _) => CopyBlockToClipboard(block, copyAsFileDrop: true);
@@ -1245,7 +4780,227 @@ public sealed class StickyNoteWindow : WpfWindow
         };
         menu.Items.Add(remove);
 
+        TryApplyDarkContextMenuStyle(menu);
         return menu;
+    }
+
+    private static bool IsResizableMedia(NoteBlock block)
+    {
+        return block.Type is NoteBlockType.Url or NoteBlockType.Image or NoteBlockType.Video or NoteBlockType.Audio;
+    }
+
+    private void AddMediaDisplayMenu(WpfContextMenu menu, NoteBlock block)
+    {
+        var full = new WpfMenuItem
+        {
+            Header = block.MediaFillNote ? "枠内表示" : "付箋内全表示"
+        };
+        full.Click += (_, _) =>
+        {
+            block.MediaFillNote = !block.MediaFillNote;
+            RenderCards();
+            MarkChanged();
+        };
+        menu.Items.Add(full);
+
+        var size = new WpfMenuItem { Header = "メディアサイズ" };
+        size.Items.Add(CreateMediaSizeMenuItem("小さめ", block, 0.62, 0.70));
+        size.Items.Add(CreateMediaSizeMenuItem("標準", block, 1.0, 1.0));
+        size.Items.Add(CreateMediaSizeMenuItem("大きめ", block, 1.25, 1.25));
+        size.Items.Add(CreateMediaSizeMenuItem("特大", block, 1.60, 1.55));
+        size.Items.Add(new WpfSeparator());
+
+        var grow = new WpfMenuItem { Header = "少し大きく" };
+        grow.Click += (_, _) => GrowMediaSize(block, 40);
+        size.Items.Add(grow);
+
+        var shrink = new WpfMenuItem { Header = "少し小さく" };
+        shrink.Click += (_, _) => GrowMediaSize(block, -40);
+        size.Items.Add(shrink);
+
+        size.Items.Add(new WpfSeparator());
+
+        var growWidth = new WpfMenuItem { Header = "横幅を少し広げる" };
+        growWidth.Click += (_, _) => GrowMediaWidth(block, 40);
+        size.Items.Add(growWidth);
+
+        var shrinkWidth = new WpfMenuItem { Header = "横幅を少し縮める" };
+        shrinkWidth.Click += (_, _) => GrowMediaWidth(block, -40);
+        size.Items.Add(shrinkWidth);
+
+        var resetWidth = new WpfMenuItem { Header = "横幅をリセット" };
+        resetWidth.Click += (_, _) => ResetMediaWidth(block);
+        size.Items.Add(resetWidth);
+
+        size.Items.Add(new WpfSeparator());
+
+        var growHeight = new WpfMenuItem { Header = "縦幅を少し広げる" };
+        growHeight.Click += (_, _) => GrowMediaHeight(block, 40);
+        size.Items.Add(growHeight);
+
+        var shrinkHeight = new WpfMenuItem { Header = "縦幅を少し縮める" };
+        shrinkHeight.Click += (_, _) => GrowMediaHeight(block, -40);
+        size.Items.Add(shrinkHeight);
+
+        var resetHeight = new WpfMenuItem { Header = "縦幅をリセット" };
+        resetHeight.Click += (_, _) => ResetMediaHeight(block);
+        size.Items.Add(resetHeight);
+
+        size.Items.Add(new WpfSeparator());
+
+        var reset = new WpfMenuItem { Header = "サイズをリセット" };
+        reset.Click += (_, _) => ResetMediaSize(block);
+        size.Items.Add(reset);
+
+        var resetViewport = new WpfMenuItem { Header = "中身の拡縮/位置をリセット" };
+        resetViewport.Click += (_, _) =>
+        {
+            ResetMediaViewport(block);
+            RenderCards();
+            MarkChanged();
+        };
+        size.Items.Add(resetViewport);
+
+        menu.Items.Add(size);
+    }
+
+    private WpfMenuItem CreateMediaSizeMenuItem(string header, NoteBlock block, double widthRatio, double heightRatio)
+    {
+        var item = new WpfMenuItem { Header = header };
+        item.Click += (_, _) => SetMediaPreset(block, widthRatio, heightRatio);
+        return item;
+    }
+
+    private void OpenBrowserRefreshSettings(NoteBlock block)
+    {
+        var dialog = new BrowserRefreshSettingsWindow(block)
+        {
+            Owner = this
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            if (block.BrowserRefreshMinutes > 0)
+            {
+                _ = RefreshUrlThumbnailAsync(block, force: true);
+            }
+
+            RenderCards();
+            MarkChanged();
+        }
+    }
+
+    private async Task RefreshUrlThumbnailAsync(NoteBlock block, bool force, bool fitCurrentFrame = false)
+    {
+        var browserUrl = NormalizeBrowserUrl(block.Source);
+        if (block.Type != NoteBlockType.Url || string.IsNullOrWhiteSpace(browserUrl))
+        {
+            return;
+        }
+
+        if (!force && !string.IsNullOrWhiteSpace(block.BrowserThumbnailPath) && File.Exists(block.BrowserThumbnailPath))
+        {
+            return;
+        }
+
+        _refreshingUrlBlocks.Add(block.Id);
+        _ = Dispatcher.BeginInvoke(new Action(RenderCards));
+
+        try
+        {
+            Directory.CreateDirectory(BrowserThumbnailDir);
+            var path = GetBrowserThumbnailPath(block);
+
+            var viewportWidth = (int)Math.Round(GetBlockMediaWidth(block));
+            var viewportHeight = (int)Math.Round(GetBlockMediaHeight(block, GetDefaultMediaHeight(block)));
+            viewportWidth = Math.Clamp(viewportWidth, 320, 2400);
+            viewportHeight = Math.Clamp(viewportHeight, 180, 1800);
+
+            var zoom = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
+            if (fitCurrentFrame)
+            {
+                // F5でサムネイル再撮影する場合は、古い内部ズーム/移動を残さず枠いっぱいに戻す。
+                ResetMediaViewport(block);
+                zoom = 1.0;
+            }
+
+            var capture = new WebThumbnailCaptureWindow();
+            await capture.CaptureAsync(browserUrl, path, viewportWidth, viewportHeight, zoom);
+
+            block.BrowserThumbnailPath = path;
+            block.BrowserLastRefreshAt = DateTime.Now;
+        }
+        catch
+        {
+            // WebView2 Runtime未導入、サイト側ブロック、ネットワーク失敗などは付箋表示を維持して無視。
+        }
+        finally
+        {
+            _refreshingUrlBlocks.Remove(block.Id);
+            Dispatcher.Invoke(() =>
+            {
+                RenderCards();
+                MarkChanged();
+            });
+        }
+    }
+
+    private static string GetBrowserThumbnailPath(NoteBlock block)
+    {
+        return Path.Combine(BrowserThumbnailDir, block.Id.ToString("N") + ".png");
+    }
+
+    private void CheckBrowserRefreshes()
+    {
+        var now = DateTime.Now;
+        foreach (var block in _note.Blocks.Where(x => x.Type == NoteBlockType.Url && x.BrowserRefreshMinutes > 0 && !IsHeavyInlineBrowserUrl(x.Source)).ToList())
+        {
+            var last = block.BrowserLastRefreshAt ?? DateTime.MinValue;
+            if (now - last >= TimeSpan.FromMinutes(Math.Max(1, block.BrowserRefreshMinutes)))
+            {
+                if (_inlineBrowsers.TryGetValue(block.Id, out var browser))
+                {
+                    try
+                    {
+                        browser.Reload();
+                    }
+                    catch
+                    {
+                    }
+
+                    block.BrowserLastRefreshAt = now;
+                    RenderCards();
+                    MarkChanged();
+                }
+                else
+                {
+                    _ = RefreshUrlThumbnailAsync(block, force: true);
+                }
+            }
+        }
+
+        foreach (var pair in _inlineBrowsers.ToList())
+        {
+            var block = _note.Blocks.FirstOrDefault(x => x.Id == pair.Key);
+            if (block is null)
+            {
+                try { pair.Value.Dispose(); } catch { }
+                _inlineBrowsers.Remove(pair.Key);
+                continue;
+            }
+
+            if (block.BrowserLoopEnabled && block.BrowserRefreshMinutes > 0 && block.BrowserLastRefreshAt is DateTime last &&
+                now - last >= TimeSpan.FromMinutes(Math.Max(1, block.BrowserRefreshMinutes)))
+            {
+                try
+                {
+                    pair.Value.Reload();
+                }
+                catch
+                {
+                }
+            }
+        }
     }
 
     private static void CopyBlockToClipboard(NoteBlock block, bool copyAsFileDrop)
@@ -1273,6 +5028,23 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void TryOpenPreview(NoteBlock block)
     {
+        if (block.Type == NoteBlockType.Url)
+        {
+            if (IsHeavyInlineBrowserUrl(block.Source))
+            {
+                OpenBlockWithDefaultApp(block);
+                return;
+            }
+
+            block.BrowserThumbnailMode = false;
+            block.BrowserInlineMode = true;
+            _inlinePreviewBlockId = block.Id;
+            block.BrowserLastRefreshAt = DateTime.Now;
+            RenderCards();
+            MarkChanged();
+            return;
+        }
+
         if (block.Type == NoteBlockType.Image ||
             block.Type == NoteBlockType.Video ||
             block.Type == NoteBlockType.Audio)
@@ -1290,8 +5062,9 @@ public sealed class StickyNoteWindow : WpfWindow
         OpenSource(GetPreferredExistingSource(block));
     }
 
-    private static UIElement? CreateImageCardPreview(string path)
+    private UIElement? CreateImageCardPreview(NoteBlock block, double previewWidth, double previewHeight)
     {
+        var path = block.Source;
         try
         {
             if (!File.Exists(path))
@@ -1303,34 +5076,41 @@ public sealed class StickyNoteWindow : WpfWindow
             bi.BeginInit();
             bi.CacheOption = BitmapCacheOption.OnLoad;
             bi.UriSource = new Uri(path, UriKind.Absolute);
-            bi.DecodePixelWidth = 420;
+            bi.DecodePixelWidth = (int)Math.Max(240, previewWidth * 1.4);
             bi.EndInit();
             bi.Freeze();
 
             var root = new Grid
             {
-                Width = 360,
-                MinHeight = 120,
-                MaxHeight = 220,
-                Margin = new Thickness(0, 4, 0, 0),
+                Width = previewWidth,
+                Height = previewHeight,
+                MinHeight = Math.Min(120, previewHeight),
+                MaxHeight = previewHeight,
+                Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
                 ClipToBounds = true
             };
+
+            var image = new WpfImage
+            {
+                Source = bi,
+                MaxHeight = previewHeight,
+                Stretch = Stretch.Uniform,
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
+                VerticalAlignment = WpfVerticalAlignment.Center
+            };
+            ApplyMediaViewportTransform(image, block);
+            AttachMediaViewportHandlers(image, block, isBrowser: false);
 
             root.Children.Add(new Border
             {
                 Background = new SolidColorBrush(WpfColor.FromArgb(35, 0, 0, 0)),
                 CornerRadius = new CornerRadius(4),
-                Child = new WpfImage
-                {
-                    Source = bi,
-                    MaxHeight = 220,
-                    Stretch = Stretch.Uniform,
-                    HorizontalAlignment = WpfHorizontalAlignment.Center,
-                    VerticalAlignment = WpfVerticalAlignment.Center
-                }
+                ClipToBounds = true,
+                Child = image
             });
 
             root.Children.Add(CreateBadge("🎨", WpfColor.FromArgb(230, 255, 255, 255), WpfColor.FromArgb(230, 25, 25, 25)));
+            root.Children.Add(CreateMediaModeBadge(block));
             return root;
         }
         catch
@@ -1339,17 +5119,16 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
-    private static UIElement CreateVideoCardPreview(string source, bool inlinePreview)
+    private UIElement CreateVideoCardPreview(NoteBlock block, bool inlinePreview, double previewWidth, double previewHeight)
     {
-        const double previewWidth = 360;
-        var previewHeight = inlinePreview ? 205.0 : 150.0;
+        var source = block.Source;
 
         var root = new Border
         {
             Width = previewWidth,
             Height = previewHeight,
-            Margin = new Thickness(0, 4, 0, 0),
-            CornerRadius = new CornerRadius(5),
+            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(block.MediaFillNote ? 2 : 5),
             Background = new SolidColorBrush(WpfColor.FromRgb(33, 34, 38)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(120, 255, 255, 255)),
             BorderThickness = new Thickness(1),
@@ -1393,6 +5172,8 @@ public sealed class StickyNoteWindow : WpfWindow
         }
 
         AddVideoThumbnailOverlays(center, source, showPlay: !inlinePreview);
+        ApplyMediaViewportTransform(center, block);
+        AttachMediaViewportHandlers(center, block, isBrowser: false);
 
         Grid.SetColumn(center, 1);
         grid.Children.Add(center);
@@ -1400,6 +5181,10 @@ public sealed class StickyNoteWindow : WpfWindow
         var right = CreateFilmStrip(previewHeight);
         Grid.SetColumn(right, 2);
         grid.Children.Add(right);
+
+        var modeBadge = CreateMediaModeBadge(block);
+        Grid.SetColumnSpan(modeBadge, 3);
+        grid.Children.Add(modeBadge);
 
         root.Child = grid;
         return root;
@@ -1525,14 +5310,15 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
-    private static UIElement CreateAudioCardPreview(string source, bool inlinePreview)
+    private UIElement CreateAudioCardPreview(NoteBlock block, bool inlinePreview, double previewWidth, double previewHeight)
     {
+        var source = block.Source;
         var root = new Border
         {
-            Width = 360,
-            Height = inlinePreview ? 170 : 132,
-            Margin = new Thickness(0, 4, 0, 0),
-            CornerRadius = new CornerRadius(5),
+            Width = previewWidth,
+            Height = previewHeight,
+            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(block.MediaFillNote ? 2 : 5),
             Background = new SolidColorBrush(WpfColor.FromArgb(135, 255, 255, 255)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 0, 0, 0)),
             BorderThickness = new Thickness(1),
@@ -1579,6 +5365,10 @@ public sealed class StickyNoteWindow : WpfWindow
             };
             grid.Children.Add(media);
         }
+
+        grid.Children.Add(CreateMediaModeBadge(block));
+        ApplyMediaViewportTransform(grid, block);
+        AttachMediaViewportHandlers(grid, block, isBrowser: false);
 
         root.Child = grid;
         return root;
@@ -1767,6 +5557,781 @@ public sealed class StickyNoteWindow : WpfWindow
                bytes[3];
     }
 
+    private UIElement CreateHeavyUrlPlaceholder(NoteBlock block, double width, double height)
+    {
+        var panel = new Border
+        {
+            Width = width,
+            Height = height,
+            Margin = new Thickness(0, 3, 0, 0),
+            Padding = new Thickness(12),
+            CornerRadius = new CornerRadius(6),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(100, 80, 80, 80)),
+            Background = new SolidColorBrush(WpfColor.FromArgb(150, 24, 26, 30))
+        };
+
+        var stack = new StackPanel { Orientation = WpfOrientation.Vertical };
+        stack.Children.Add(new TextBlock
+        {
+            Text = "このURLは付箋内ブラウザを停止しています",
+            Foreground = WpfBrushes.White,
+            FontWeight = FontWeights.SemiBold,
+            FontSize = Math.Max(12, GetCardFontSize())
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "X / Twitter系ページはWebView2内で重くなりやすいため、安全のため外部ブラウザで開いてください。",
+            Foreground = new SolidColorBrush(WpfColor.FromRgb(210, 214, 226)),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 6, 0, 0),
+            FontSize = Math.Max(10, GetCardFontSize() - 2)
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = NormalizeBrowserUrl(block.Source),
+            Foreground = new SolidColorBrush(WpfColor.FromRgb(170, 205, 255)),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Margin = new Thickness(0, 8, 0, 0),
+            FontSize = Math.Max(10, GetCardFontSize() - 2)
+        });
+        stack.Children.Add(new TextBlock
+        {
+            Text = "ダブルクリックで外部ブラウザを開きます。右クリックメニューから削除できます。",
+            Foreground = new SolidColorBrush(WpfColor.FromRgb(210, 214, 226)),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 8, 0, 0),
+            FontSize = Math.Max(10, GetCardFontSize() - 3)
+        });
+
+        panel.Child = stack;
+        return panel;
+    }
+
+    private UIElement CreateUrlCardPreview(NoteBlock block, double previewWidth, double height, string fontColor, double fontSize, bool inlinePreview)
+    {
+        var url = block.Source;
+        var host = "URL";
+        try
+        {
+            var normalized = NormalizeBrowserUrl(url);
+            if (!string.IsNullOrWhiteSpace(normalized) && Uri.TryCreate(normalized, UriKind.Absolute, out var uri))
+            {
+                host = string.IsNullOrWhiteSpace(uri.Host) ? uri.Scheme : uri.Host;
+            }
+        }
+        catch
+        {
+        }
+
+        var root = new Border
+        {
+            Width = previewWidth,
+            Height = height,
+            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(block.MediaFillNote ? 0 : 5),
+            Background = block.MediaFillNote
+                ? WpfBrushes.Transparent
+                : new SolidColorBrush(WpfColor.FromArgb(120, 255, 255, 255)),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 0, 0, 0)),
+            BorderThickness = block.MediaFillNote ? new Thickness(0) : new Thickness(1),
+            ClipToBounds = true
+        };
+
+        var grid = new Grid();
+        var footerHeight = block.MediaFillNote || inlinePreview ? 0 : 42;
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(Math.Max(80, height - footerHeight)) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = footerHeight > 0 ? GridLength.Auto : new GridLength(0) });
+
+        if (inlinePreview)
+        {
+            var browser = CreateInlineBrowser(block, previewWidth, Math.Max(80, height - footerHeight));
+            Grid.SetRow(browser, 0);
+            grid.Children.Add(browser);
+        }
+        else
+        {
+            var thumb = CreateBrowserThumbnailLayer(block, previewWidth, Math.Max(80, height - footerHeight));
+            Grid.SetRow(thumb, 0);
+            grid.Children.Add(thumb);
+        }
+
+        var footer = new Grid
+        {
+            Height = 42,
+            Background = new SolidColorBrush(WpfColor.FromArgb(150, 245, 255, 250)),
+            Margin = new Thickness(0)
+        };
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(56) });
+        footer.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var icon = new TextBlock
+        {
+            Text = inlinePreview ? "🌐" : "URL",
+            FontSize = inlinePreview ? 20 : 12,
+            FontWeight = FontWeights.SemiBold,
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Foreground = MakeBrush(fontColor, 255)
+        };
+        Grid.SetColumn(icon, 0);
+        footer.Children.Add(icon);
+
+        var panel = new StackPanel
+        {
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        var foreground = MakeBrush(fontColor, 255);
+        panel.Children.Add(new TextBlock
+        {
+            Text = host,
+            FontSize = Math.Max(10, fontSize),
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = foreground
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = url,
+            FontSize = Math.Max(8, fontSize - 2),
+            Opacity = 0.72,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = foreground
+        });
+        Grid.SetColumn(panel, 1);
+        footer.Children.Add(panel);
+
+        if (block.BrowserShowTimer)
+        {
+            footer.Children.Add(CreateBrowserTimerBadge(block));
+        }
+
+        if (footerHeight > 0)
+        {
+            Grid.SetRow(footer, 1);
+            grid.Children.Add(footer);
+        }
+
+        grid.Children.Add(CreateMediaModeBadge(block));
+
+        root.Child = grid;
+        return root;
+    }
+
+    private UIElement CreateBrowserThumbnailLayer(NoteBlock block, double previewWidth, double previewHeight)
+    {
+        var grid = new Grid
+        {
+            Width = previewWidth,
+            Height = previewHeight,
+            Background = new SolidColorBrush(WpfColor.FromRgb(24, 26, 30)),
+            ClipToBounds = true
+        };
+
+        if (!string.IsNullOrWhiteSpace(block.BrowserThumbnailPath) && File.Exists(block.BrowserThumbnailPath))
+        {
+            try
+            {
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.UriSource = new Uri(block.BrowserThumbnailPath, UriKind.Absolute);
+                bi.DecodePixelWidth = (int)Math.Max(240, previewWidth * 1.4);
+                bi.EndInit();
+                bi.Freeze();
+
+                var image = new WpfImage
+                {
+                    Source = bi,
+                    Stretch = Stretch.UniformToFill,
+                    HorizontalAlignment = WpfHorizontalAlignment.Center,
+                    VerticalAlignment = WpfVerticalAlignment.Center
+                };
+                ApplyMediaViewportTransform(image, block);
+                AttachMediaViewportHandlers(image, block, isBrowser: false);
+                grid.Children.Add(image);
+            }
+            catch
+            {
+                grid.Children.Add(CreateInlineMessage("URLサムネイルを表示できません"));
+            }
+        }
+        else
+        {
+            grid.Children.Add(CreateInlineMessage("WebView2でサムネイル準備中..."));
+        }
+
+        if (block.BrowserRefreshMinutes > 0)
+        {
+            grid.Children.Add(CreateSmallCornerBadge($"更新 {block.BrowserRefreshMinutes}分"));
+        }
+
+        if (block.BrowserLoopEnabled)
+        {
+            grid.Children.Add(CreateSmallCornerBadge("LOOP", bottom: true));
+        }
+
+        if (string.IsNullOrWhiteSpace(block.BrowserThumbnailPath) || !File.Exists(block.BrowserThumbnailPath))
+        {
+            AttachMediaViewportHandlers(grid, block, isBrowser: false);
+        }
+
+        return grid;
+    }
+
+    private UIElement CreateInlineBrowser(NoteBlock block, double previewWidth, double height)
+    {
+        var browserHost = new Grid
+        {
+            Width = previewWidth,
+            Height = height,
+            Background = new SolidColorBrush(WpfColor.FromRgb(24, 26, 30)),
+            ClipToBounds = true
+        };
+
+        var url = NormalizeBrowserUrl(block.Source);
+        if (string.IsNullOrWhiteSpace(url))
+        {
+            browserHost.Children.Add(CreateInlineMessage("このURLは付箋内ブラウザで表示できません"));
+            return browserHost;
+        }
+
+        try
+        {
+            if (!_inlineBrowsers.TryGetValue(block.Id, out var browser))
+            {
+                browser = new WebView2
+                {
+                    DefaultBackgroundColor = System.Drawing.Color.White
+                };
+                _inlineBrowsers[block.Id] = browser;
+            }
+
+            DetachElementFromParent(browser);
+
+            browser.Width = previewWidth;
+            browser.Height = height;
+            try
+            {
+                browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
+            }
+            catch
+            {
+            }
+
+            browser.PreviewKeyDown -= OnInlineBrowserPreviewKeyDown;
+            browser.PreviewKeyDown += OnInlineBrowserPreviewKeyDown;
+
+            if (!Equals(browser.Tag, "MvStickyWebView2DirectOperation"))
+            {
+                AttachMediaViewportHandlers(browser, block, isBrowser: true);
+                browser.Tag = "MvStickyWebView2DirectOperation";
+            }
+
+            browserHost.Children.Add(browser);
+            _ = NavigateInlineBrowserAsync(browser, block);
+        }
+        catch
+        {
+            browserHost.Children.Add(CreateInlineMessage("このURLは付箋内ブラウザで表示できません"));
+        }
+
+        if (block.BrowserLoopEnabled)
+        {
+            browserHost.Children.Add(CreateSmallCornerBadge("LOOP", bottom: true));
+        }
+
+        return browserHost;
+    }
+
+    private UIElement CreateInlineBrowserAddressBar(NoteBlock block)
+    {
+        var compact = block.MediaFillNote;
+        var bar = new Grid
+        {
+            Background = new SolidColorBrush(WpfColor.FromArgb(245, 18, 19, 24)),
+            Margin = new Thickness(0),
+            Height = compact ? 28 : 34
+        };
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var home = CreateAddressBarButton("⌂", 30);
+        home.ToolTip = "設定URLに戻る";
+        home.FontSize = compact ? 13 : 15;
+        home.Click += (_, _) =>
+        {
+            NavigateInlineBrowserHome(block);
+        };
+        Grid.SetColumn(home, 0);
+        bar.Children.Add(home);
+
+        var box = new WpfTextBox
+        {
+            Text = block.Source,
+            Margin = new Thickness(4, compact ? 2 : 3, 4, compact ? 2 : 3),
+            Padding = new Thickness(6, 2, 6, 2),
+            FontSize = compact ? 11 : 12,
+            Background = new SolidColorBrush(WpfColor.FromRgb(30, 32, 38)),
+            Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromRgb(86, 90, 108)),
+            CaretBrush = WpfBrushes.White,
+            VerticalContentAlignment = WpfVerticalAlignment.Center
+        };
+        box.KeyDown += (_, e) =>
+        {
+            if (e.Key == Key.Enter)
+            {
+                NavigateFromAddressBar(block, box.Text);
+                e.Handled = true;
+            }
+        };
+        box.PreviewMouseWheel += (_, e) =>
+        {
+            e.Handled = true;
+        };
+        Grid.SetColumn(box, 1);
+        bar.Children.Add(box);
+
+        var status = new TextBlock
+        {
+            Text = GetBrowserRefreshStatusText(block),
+            Foreground = _refreshingUrlBlocks.Contains(block.Id)
+                ? new SolidColorBrush(WpfColor.FromRgb(255, 220, 90))
+                : new SolidColorBrush(WpfColor.FromRgb(190, 194, 208)),
+            FontSize = compact ? 12 : 13.2,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Margin = new Thickness(4, 0, 6, 0)
+        };
+        Grid.SetColumn(status, 2);
+        bar.Children.Add(status);
+
+        var go = CreateAddressBarButton("移動", compact ? 42 : 48);
+        go.Click += (_, _) => NavigateFromAddressBar(block, box.Text);
+        Grid.SetColumn(go, 3);
+        bar.Children.Add(go);
+
+        var refresh = CreateAddressBarButton("更新", compact ? 42 : 48);
+        refresh.Click += (_, _) =>
+        {
+            if (_inlineBrowsers.TryGetValue(block.Id, out var browser))
+            {
+                try { browser.Reload(); } catch { }
+            }
+            block.BrowserLastRefreshAt = DateTime.Now;
+            _ = RefreshUrlThumbnailAsync(block, force: true, fitCurrentFrame: false);
+            RenderCards();
+            MarkChanged();
+        };
+        Grid.SetColumn(refresh, 4);
+        bar.Children.Add(refresh);
+
+        var favorite = CreateAddressBarButton("★", 30);
+        favorite.ToolTip = "お気に入り";
+        favorite.FontSize = compact ? 13 : 14;
+        favorite.Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 226, 86));
+        favorite.Click += (_, _) => ShowBrowserFavoritesMenu(block);
+        Grid.SetColumn(favorite, 5);
+        bar.Children.Add(favorite);
+
+        var menu = CreateAddressBarButton("☰", 30);
+        menu.ToolTip = "メニュー";
+        menu.Click += (_, _) => ShowBlockContextMenuWinForms(block);
+        menu.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(block);
+            e.Handled = true;
+        };
+        Grid.SetColumn(menu, 6);
+        bar.Children.Add(menu);
+
+        return bar;
+    }
+
+    private void ShowBrowserFavoritesMenu(NoteBlock block)
+    {
+        if (block.Type != NoteBlockType.Url)
+        {
+            return;
+        }
+
+        var menu = CreateDarkWinFormsMenu();
+        WinFormsToolStripMenuItem? hoveredFavoriteItem = null;
+
+        menu.KeyDown += (_, e) =>
+        {
+            if (e.KeyCode == System.Windows.Forms.Keys.Delete && hoveredFavoriteItem?.Tag is Guid favoriteId)
+            {
+                BrowserFavorites.Remove(favoriteId);
+                menu.Close();
+                e.Handled = true;
+            }
+        };
+
+        menu.Items.Add(CreateWinFormsMenuItem("お気に入りに登録", () =>
+        {
+            var url = GetCurrentBrowserUrl(block);
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                url = NormalizeBrowserUrl(block.Source);
+            }
+
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                return;
+            }
+
+            BrowserFavorites.AddOrUpdate(url, GetCurrentBrowserTitle(block, url));
+            MarkChanged();
+        }));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+
+        var favorites = BrowserFavorites.Load();
+        if (favorites.Count == 0)
+        {
+            var empty = new WinFormsToolStripMenuItem("登録お気に入りなし")
+            {
+                Enabled = false
+            };
+            menu.Items.Add(empty);
+        }
+        else
+        {
+            foreach (var favorite in favorites)
+            {
+                var label = CreateFavoriteMenuLabel(favorite);
+                var item = CreateWinFormsMenuItem(label, () =>
+                {
+                    BrowserFavorites.Touch(favorite.Id);
+                    NavigateFromAddressBar(block, favorite.Url);
+                });
+                item.Tag = favorite.Id;
+                item.ToolTipText = favorite.Url + "\nマウスを乗せてDeleteで削除";
+                item.MouseEnter += (_, _) => hoveredFavoriteItem = item;
+                menu.Items.Add(item);
+            }
+        }
+
+        ShowDarkWinFormsMenu(menu);
+    }
+
+    private static string CreateFavoriteMenuLabel(BrowserFavorite favorite)
+    {
+        var title = string.IsNullOrWhiteSpace(favorite.Title) ? favorite.Url : favorite.Title.Trim();
+        title = title.Replace("\r", " ").Replace("\n", " ");
+        if (title.Length > 42) title = title[..42] + "...";
+        return "★ " + title;
+    }
+
+    private string GetCurrentBrowserUrl(NoteBlock block)
+    {
+        try
+        {
+            if (_inlineBrowsers.TryGetValue(block.Id, out var browser) && browser.CoreWebView2 is not null)
+            {
+                var source = browser.CoreWebView2.Source;
+                if (!string.IsNullOrWhiteSpace(source))
+                {
+                    return source;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return NormalizeBrowserUrl(block.Source);
+    }
+
+    private string GetCurrentBrowserTitle(NoteBlock block, string fallbackUrl)
+    {
+        try
+        {
+            if (_inlineBrowsers.TryGetValue(block.Id, out var browser) && browser.CoreWebView2 is not null)
+            {
+                var title = browser.CoreWebView2.DocumentTitle;
+                if (!string.IsNullOrWhiteSpace(title))
+                {
+                    return title;
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            var uri = new Uri(fallbackUrl);
+            return string.IsNullOrWhiteSpace(uri.Host) ? fallbackUrl : uri.Host;
+        }
+        catch
+        {
+            return fallbackUrl;
+        }
+    }
+
+    private void OpenBrowserExtensionManager(NoteBlock block)
+    {
+        var window = new BrowserExtensionManagerWindow(
+            () => _inlineBrowsers.TryGetValue(block.Id, out var browser) ? browser : null,
+            url => NavigateFromAddressBar(block, url))
+        {
+            Owner = this
+        };
+        window.Show();
+    }
+
+    private string GetBrowserRefreshStatusText(NoteBlock block)
+    {
+        if (_refreshingUrlBlocks.Contains(block.Id))
+        {
+            return "更新中...";
+        }
+
+        return block.BrowserLastRefreshAt is DateTime last
+            ? "更新 " + last.ToString("HH:mm:ss", CultureInfo.InvariantCulture)
+            : "未更新";
+    }
+
+    private WpfButton CreateAddressBarButton(string text, double width)
+    {
+        return new WpfButton
+        {
+            Content = text,
+            Width = width,
+            Height = 24,
+            Margin = new Thickness(2, 3, 2, 3),
+            Padding = new Thickness(0),
+            FontSize = 11,
+            Background = new SolidColorBrush(WpfColor.FromRgb(38, 42, 52)),
+            Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromRgb(94, 100, 122)),
+            BorderThickness = new Thickness(1),
+            Focusable = false
+        };
+    }
+
+    private void SetBlockUrlToCurrentBrowser(NoteBlock block)
+    {
+        if (block.Type != NoteBlockType.Url)
+        {
+            return;
+        }
+
+        var currentUrl = GetCurrentBrowserUrl(block);
+        if (string.IsNullOrWhiteSpace(currentUrl))
+        {
+            currentUrl = block.Source;
+        }
+
+        var normalized = NormalizeBrowserUrl(currentUrl);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return;
+        }
+
+        block.Source = normalized;
+        block.OriginalSource = normalized;
+
+        var title = GetCurrentBrowserTitle(block, normalized);
+        block.Title = string.IsNullOrWhiteSpace(title) ? normalized : title;
+        block.BrowserLastRefreshAt = DateTime.Now;
+        block.BrowserInlineMode = true;
+        block.BrowserThumbnailMode = false;
+
+        _inlinePreviewBlockId = block.Id;
+        _inlineBrowserNavigatedUrls[block.Id] = normalized;
+        _inlineBrowserNavigationStarting.Remove(block.Id);
+
+        RenderCards();
+        MarkChanged();
+    }
+
+    private void NavigateInlineBrowserHome(NoteBlock block)
+    {
+        if (block.Type != NoteBlockType.Url)
+        {
+            return;
+        }
+
+        var homeUrl = NormalizeBrowserUrl(block.Source);
+        if (string.IsNullOrWhiteSpace(homeUrl))
+        {
+            return;
+        }
+
+        block.BrowserThumbnailMode = false;
+        block.BrowserInlineMode = true;
+        block.BrowserLastRefreshAt = DateTime.Now;
+        _inlinePreviewBlockId = block.Id;
+        _inlineBrowserNavigatedUrls.Remove(block.Id);
+        _inlineBrowserNavigationStarting.Remove(block.Id);
+
+        if (_inlineBrowsers.TryGetValue(block.Id, out var browser))
+        {
+            _ = NavigateInlineBrowserAsync(browser, block, force: true);
+        }
+        else
+        {
+            RenderCards();
+        }
+
+        MarkChanged();
+    }
+
+    private void NavigateFromAddressBar(NoteBlock block, string rawUrl)
+    {
+        var normalized = NormalizeBrowserUrl(rawUrl);
+        if (string.IsNullOrWhiteSpace(normalized))
+        {
+            return;
+        }
+
+        block.Source = normalized;
+        block.OriginalSource = normalized;
+        block.Title = normalized;
+        block.BrowserLastRefreshAt = DateTime.Now;
+
+        _inlineBrowserNavigatedUrls.Remove(block.Id);
+        _inlineBrowserNavigationStarting.Remove(block.Id);
+
+        if (_inlineBrowsers.TryGetValue(block.Id, out var browser))
+        {
+            _ = NavigateInlineBrowserAsync(browser, block, force: true);
+        }
+
+        RenderCards();
+        MarkChanged();
+    }
+
+    private static UIElement CreateBrowserTimerBadge(NoteBlock block)
+    {
+        var text = block.BrowserLastRefreshAt is DateTime last
+            ? "更新 " + last.ToString("HH:mm", CultureInfo.InvariantCulture)
+            : "未更新";
+
+        return new Border
+        {
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = new Thickness(0, 3, 5, 0),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(WpfColor.FromArgb(190, 20, 20, 20)),
+            Padding = new Thickness(8, 2, 8, 2),
+            Child = new TextBlock
+            {
+                Text = UiText.Translate(text),
+                FontSize = 12,
+                Foreground = WpfBrushes.White
+            }
+        };
+    }
+
+    private static UIElement CreateSmallCornerBadge(string text, bool bottom = false)
+    {
+        return new Border
+        {
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            VerticalAlignment = bottom ? WpfVerticalAlignment.Bottom : WpfVerticalAlignment.Top,
+            Margin = new Thickness(0, 5, 5, 5),
+            CornerRadius = new CornerRadius(10),
+            Background = new SolidColorBrush(WpfColor.FromArgb(210, 20, 20, 20)),
+            Padding = new Thickness(8, 2, 8, 2),
+            Child = new TextBlock
+            {
+                Text = UiText.Translate(text),
+                FontSize = 10,
+                Foreground = WpfBrushes.White
+            }
+        };
+    }
+
+    private static UIElement CreateFileCardPreview(string source, double previewWidth, string fontColor, double fontSize)
+    {
+        var ext = Path.GetExtension(source).ToLowerInvariant();
+        var (icon, label) = ext switch
+        {
+            ".pdf" => ("PDF", "PDF document"),
+            ".md" or ".markdown" => ("MD", "Markdown document"),
+            _ => ("FILE", "File")
+        };
+
+        var root = new Border
+        {
+            Width = previewWidth,
+            Height = 82,
+            Margin = new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(5),
+            Background = new SolidColorBrush(WpfColor.FromArgb(120, 255, 255, 255)),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 0, 0, 0)),
+            BorderThickness = new Thickness(1),
+            ClipToBounds = true
+        };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(66) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        var docIcon = new Border
+        {
+            Width = 44,
+            Height = 52,
+            CornerRadius = new CornerRadius(4),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(140, 0, 0, 0)),
+            Background = new SolidColorBrush(ext == ".pdf"
+                ? WpfColor.FromArgb(230, 255, 225, 225)
+                : WpfColor.FromArgb(230, 225, 238, 255)),
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = icon,
+                FontSize = icon.Length > 2 ? 10 : 14,
+                FontWeight = FontWeights.Bold,
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
+                VerticalAlignment = WpfVerticalAlignment.Center
+            }
+        };
+        Grid.SetColumn(docIcon, 0);
+        grid.Children.Add(docIcon);
+
+        var panel = new StackPanel
+        {
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Margin = new Thickness(0, 0, 8, 0)
+        };
+        var foreground = MakeBrush(fontColor, 255);
+        panel.Children.Add(new TextBlock
+        {
+            Text = label,
+            FontSize = Math.Max(10, fontSize),
+            FontWeight = FontWeights.SemiBold,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = foreground
+        });
+        panel.Children.Add(new TextBlock
+        {
+            Text = Path.GetFileName(source),
+            FontSize = Math.Max(8, fontSize - 2),
+            Opacity = 0.72,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            Foreground = foreground
+        });
+        Grid.SetColumn(panel, 1);
+        grid.Children.Add(panel);
+
+        root.Child = grid;
+        return root;
+    }
+
     private static WpfMediaElement CreateInlineMediaElement(string source, bool isAudioOnly)
     {
         var media = new WpfMediaElement
@@ -1846,7 +6411,7 @@ public sealed class StickyNoteWindow : WpfWindow
     {
         var root = new Grid
         {
-            Width = 360,
+            Width = 260,
             Height = 92,
             Margin = new Thickness(0, 4, 0, 0),
             Background = new SolidColorBrush(WpfColor.FromArgb(65, 255, 255, 255))
@@ -1902,7 +6467,7 @@ public sealed class StickyNoteWindow : WpfWindow
             Margin = new Thickness(0, 7, 7, 0),
             Child = new TextBlock
             {
-                Text = text,
+                Text = UiText.Translate(text),
                 FontSize = 13,
                 Foreground = new SolidColorBrush(foreground),
                 FontWeight = FontWeights.SemiBold
@@ -2072,6 +6637,30 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
+    private static string LightenForTransparency(string color, double amount)
+    {
+        try
+        {
+            amount = Math.Clamp(amount, 0.0, 1.0);
+            var converted = WpfColorConverter.ConvertFromString(color);
+            if (converted is not WpfColor parsed)
+            {
+                return color;
+            }
+
+            byte Blend(byte value)
+            {
+                return (byte)Math.Clamp(value + (255 - value) * amount * 0.65, 0, 255);
+            }
+
+            return $"#{parsed.A:X2}{Blend(parsed.R):X2}{Blend(parsed.G):X2}{Blend(parsed.B):X2}";
+        }
+        catch
+        {
+            return color;
+        }
+    }
+
     private static WpfBrush MakeBrush(string color, byte? alphaOverride = null)
     {
         try
@@ -2093,6 +6682,12 @@ public sealed class StickyNoteWindow : WpfWindow
 
     public void FlushToModel()
     {
+        if (_note.IsEditMode && (_editPanelSplitAdjusted || HasSavedEditPanelSplit()))
+        {
+            CaptureEditPanelSplitFromActuals();
+        }
+
+        _note.TitleText = _titleEditor.Text;
         _note.Text = _editor.Text;
         _note.Left = Left;
         _note.Top = Top;

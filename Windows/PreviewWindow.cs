@@ -20,6 +20,7 @@ using WpfThickness = System.Windows.Thickness;
 using WpfVerticalAlignment = System.Windows.VerticalAlignment;
 using WpfWindow = System.Windows.Window;
 using WpfWindowStartupLocation = System.Windows.WindowStartupLocation;
+using MvSticky.Services;
 
 namespace MvSticky.Windows;
 
@@ -94,6 +95,7 @@ public sealed class PreviewWindow : WpfWindow
         root.Children.Add(buttons);
 
         Content = root;
+        UiText.ApplyToWindow(this);
     }
 
     public static bool TryShow(NoteBlock block)

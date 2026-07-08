@@ -1,16 +1,19 @@
 using System;
 using System.Globalization;
 using MvSticky.Models;
-using WpfBrushes = System.Windows.Media.Brushes;
+using WpfBrush = System.Windows.Media.Brush;
 using WpfButton = System.Windows.Controls.Button;
+using WpfColor = System.Windows.Media.Color;
 using WpfComboBox = System.Windows.Controls.ComboBox;
 using WpfGrid = System.Windows.Controls.Grid;
 using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
 using WpfLabel = System.Windows.Controls.Label;
 using WpfMessageBox = System.Windows.MessageBox;
 using WpfResizeMode = System.Windows.ResizeMode;
+using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
 using WpfStackPanel = System.Windows.Controls.StackPanel;
 using WpfTextBox = System.Windows.Controls.TextBox;
+using WpfTextBlock = System.Windows.Controls.TextBlock;
 using WpfThickness = System.Windows.Thickness;
 using WpfVerticalAlignment = System.Windows.VerticalAlignment;
 using WpfWindow = System.Windows.Window;
@@ -24,6 +27,7 @@ using WpfOrientation = System.Windows.Controls.Orientation;
 using WinFormsColorDialog = System.Windows.Forms.ColorDialog;
 using WinFormsDialogResult = System.Windows.Forms.DialogResult;
 using DrawingColor = System.Drawing.Color;
+using MvSticky.Services;
 
 namespace MvSticky.Windows;
 
@@ -36,6 +40,14 @@ public sealed class SettingsWindow : WpfWindow
     private readonly WpfTextBox _fontSizeBox;
     private readonly WpfTextBox _fontColorBox;
 
+    private static readonly WpfBrush WindowBackground = new WpfSolidColorBrush(WpfColor.FromRgb(24, 24, 28));
+    private static readonly WpfBrush MainForeground = new WpfSolidColorBrush(WpfColor.FromRgb(238, 238, 242));
+    private static readonly WpfBrush SubForeground = new WpfSolidColorBrush(WpfColor.FromRgb(180, 184, 198));
+    private static readonly WpfBrush InputBackground = new WpfSolidColorBrush(WpfColor.FromRgb(18, 19, 24));
+    private static readonly WpfBrush PanelBorder = new WpfSolidColorBrush(WpfColor.FromRgb(86, 88, 104));
+    private static readonly WpfBrush ButtonBackground = new WpfSolidColorBrush(WpfColor.FromRgb(38, 40, 48));
+    private static readonly WpfBrush InputComboForeground = new WpfSolidColorBrush(WpfColor.FromRgb(20, 20, 24));
+
     public SettingsWindow(AppSettings settings)
     {
         _settings = settings;
@@ -46,11 +58,13 @@ public sealed class SettingsWindow : WpfWindow
         WindowStartupLocation = WpfWindowStartupLocation.CenterScreen;
         WindowStyle = WpfWindowStyle.SingleBorderWindow;
         ResizeMode = WpfResizeMode.NoResize;
-        Background = WpfBrushes.White;
+        Background = WindowBackground;
+        Foreground = MainForeground;
 
         var root = new WpfStackPanel
         {
-            Margin = new WpfThickness(16)
+            Margin = new WpfThickness(16),
+            Background = WindowBackground
         };
 
         _widthBox = CreateTextBox(_settings.DefaultNoteWidth.ToString(CultureInfo.InvariantCulture));
@@ -65,11 +79,12 @@ public sealed class SettingsWindow : WpfWindow
         root.Children.Add(CreateRow("既定フォントサイズ", _fontSizeBox));
         root.Children.Add(CreateRow("既定フォント色", CreateColorPickerEditor(_fontColorBox)));
 
-        var hint = new System.Windows.Controls.TextBlock
+        var hint = new WpfTextBlock
         {
             Text = "フォント色は #FF262219 のようなARGB形式で指定します。",
             Margin = new WpfThickness(0, 8, 0, 14),
-            Opacity = 0.7
+            Foreground = SubForeground,
+            Opacity = 0.95
         };
         root.Children.Add(hint);
 
@@ -79,21 +94,11 @@ public sealed class SettingsWindow : WpfWindow
             HorizontalAlignment = WpfHorizontalAlignment.Right
         };
 
-        var save = new WpfButton
-        {
-            Content = "保存",
-            Width = 86,
-            Height = 30,
-            Margin = new WpfThickness(0, 0, 8, 0)
-        };
+        var save = CreateButton("保存", 86);
+        save.Margin = new WpfThickness(0, 0, 8, 0);
         save.Click += (_, _) => SaveAndClose();
 
-        var cancel = new WpfButton
-        {
-            Content = "キャンセル",
-            Width = 96,
-            Height = 30
-        };
+        var cancel = CreateButton("キャンセル", 96);
         cancel.Click += (_, _) => Close();
 
         buttons.Children.Add(save);
@@ -101,6 +106,20 @@ public sealed class SettingsWindow : WpfWindow
         root.Children.Add(buttons);
 
         Content = root;
+        UiText.ApplyToWindow(this);
+    }
+
+    private static WpfButton CreateButton(string text, double width)
+    {
+        return new WpfButton
+        {
+            Content = UiText.Translate(text),
+            Width = width,
+            Height = 30,
+            Background = ButtonBackground,
+            Foreground = MainForeground,
+            BorderBrush = PanelBorder
+        };
     }
 
     private static WpfTextBox CreateTextBox(string text)
@@ -109,7 +128,11 @@ public sealed class SettingsWindow : WpfWindow
         {
             Text = text,
             VerticalContentAlignment = WpfVerticalAlignment.Center,
-            Height = 28
+            Height = 28,
+            Background = InputBackground,
+            Foreground = MainForeground,
+            BorderBrush = PanelBorder,
+            CaretBrush = MainForeground
         };
     }
 
@@ -123,13 +146,9 @@ public sealed class SettingsWindow : WpfWindow
         textBox.Width = 170;
         panel.Children.Add(textBox);
 
-        var button = new WpfButton
-        {
-            Content = "選択...",
-            Width = 72,
-            Height = 28,
-            Margin = new WpfThickness(8, 0, 0, 0)
-        };
+        var button = CreateButton("選択...", 72);
+        button.Height = 28;
+        button.Margin = new WpfThickness(8, 0, 0, 0);
         button.Click += (_, _) =>
         {
             var picked = PickColor(textBox.Text);
@@ -162,7 +181,6 @@ public sealed class SettingsWindow : WpfWindow
         }
         catch
         {
-            // ColorDialogを開けない場合は変更しない。
         }
 
         return null;
@@ -190,7 +208,10 @@ public sealed class SettingsWindow : WpfWindow
         var combo = new WpfComboBox
         {
             IsEditable = true,
-            Height = 28
+            Height = 28,
+            Background = InputBackground,
+            Foreground = InputComboForeground,
+            BorderBrush = PanelBorder
         };
 
         foreach (var font in new[] { "Yu Gothic UI", "Meiryo", "Segoe UI", "Consolas", "Impact", "MS Gothic", "BIZ UDPGothic" })
@@ -213,8 +234,9 @@ public sealed class SettingsWindow : WpfWindow
 
         var lab = new WpfLabel
         {
-            Content = label,
+            Content = UiText.Translate(label),
             Padding = new WpfThickness(0),
+            Foreground = MainForeground,
             VerticalContentAlignment = WpfVerticalAlignment.Center
         };
         WpfGrid.SetColumn(lab, 0);
@@ -229,19 +251,19 @@ public sealed class SettingsWindow : WpfWindow
     {
         if (!TryReadDouble(_widthBox.Text, 180, 1200, out var width))
         {
-            WpfMessageBox.Show("付箋幅は 180〜1200 の数値で指定してください。", "MvSticky");
+            WpfMessageBox.Show(UiText.T("付箋幅は 180〜1200 の数値で指定してください。", "Enter a note width from 180 to 1200."), "MvSticky");
             return;
         }
 
         if (!TryReadDouble(_heightBox.Text, 120, 900, out var height))
         {
-            WpfMessageBox.Show("付箋高さは 120〜900 の数値で指定してください。", "MvSticky");
+            WpfMessageBox.Show(UiText.T("付箋高さは 120〜900 の数値で指定してください。", "Enter a note height from 120 to 900."), "MvSticky");
             return;
         }
 
         if (!TryReadDouble(_fontSizeBox.Text, 8, 72, out var fontSize))
         {
-            WpfMessageBox.Show("フォントサイズは 8〜72 の数値で指定してください。", "MvSticky");
+            WpfMessageBox.Show(UiText.T("フォントサイズは 8〜72 の数値で指定してください。", "Enter a font size from 8 to 72."), "MvSticky");
             return;
         }
 
@@ -252,7 +274,7 @@ public sealed class SettingsWindow : WpfWindow
         }
         catch
         {
-            WpfMessageBox.Show("フォント色は #FF262219 のような形式で指定してください。", "MvSticky");
+            WpfMessageBox.Show(UiText.T("フォント色は #FF262219 のような形式で指定してください。", "Enter the font color in a format such as #FF262219."), "MvSticky");
             return;
         }
 

@@ -9,6 +9,7 @@ using WpfBrushes = System.Windows.Media.Brushes;
 using WpfStretch = System.Windows.Media.Stretch;
 using WpfThickness = System.Windows.Thickness;
 using WpfBitmapImage = System.Windows.Media.Imaging.BitmapImage;
+using MvSticky.Services;
 
 namespace MvSticky.Windows;
 

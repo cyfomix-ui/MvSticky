@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>MvStickyでできること</title>
+  <style>
+    :root{color-scheme:dark;--bg:#101218;--panel:#181b24;--line:#3a4052;--fg:#f5f7fb;--muted:#b7bfd4;--accent:#8ee6c3;--accent2:#ffd86b;--blue:#9fd5ff;}
+    body{margin:0;background:radial-gradient(circle at top left,#21362f 0,#101218 35%,#0c0e14 100%);color:var(--fg);font-family:'Segoe UI','Yu Gothic UI',Meiryo,sans-serif;line-height:1.75;}
+    main{max-width:1100px;margin:0 auto;padding:32px 24px 56px;}
+    h1{font-size:34px;margin:0 0 8px;color:var(--accent);} h2{margin-top:28px;color:var(--accent2);font-size:22px;}
+    .lead{color:var(--muted);font-size:17px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:22px}.card{background:rgba(24,27,36,.92);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,.25)}
+    .card h3{margin:0 0 8px;color:var(--blue);font-size:18px}.card p{margin:0;color:#dce3f4}ul{padding-left:1.35em}.note{background:#12251f;border:1px solid #2b715c;border-radius:14px;padding:16px;margin-top:20px;color:#d9fff1}code{background:#0b0d12;border:1px solid #303545;border-radius:6px;padding:2px 6px}
+  </style>
+</head>
+<body><main>
+  <h1>MvStickyでできること</h1>
+  <p class="lead">MvStickyは、デスクトップ上に貼り付く付箋へ、テキスト・画像・動画・音声・URLブラウザをまとめて置ける、常駐型メディア付箋アプリです。</p>
+  <section class="grid">
+    <article class="card"><h3>テキスト付箋</h3><p>タイトルと本文を持つ付箋を作成できます。色、透明度、フォント、文字色、文字サイズを付箋ごとに調整できます。</p></article>
+    <article class="card"><h3>メディア添付</h3><p>画像、動画、音声、PDF、Markdown、通常ファイルを付箋へ貼り付けられます。ExplorerからのDrag & Dropやクリップボード貼り付けに対応します。</p></article>
+    <article class="card"><h3>付箋内ブラウザ</h3><p>HTTP/HTTPS URLをWebView2で付箋内に表示できます。ホーム、更新、戻る/進む、URL再設定、お気に入り、定期更新に対応します。</p></article>
+    <article class="card"><h3>メディアサイズ調整</h3><p>本文欄とメディア欄の比率、メディアごとの横幅・縦幅、内部ズームや表示位置を調整して保存できます。</p></article>
+    <article class="card"><h3>アラーム</h3><p>ワンタイム、毎日定刻、毎時指定分、タイマーで付箋を通知できます。標準音または任意の音声ファイルを指定できます。</p></article>
+    <article class="card"><h3>検索・パレット・履歴</h3><p>付箋検索、トレイの付箋パレット、削除付箋履歴から、目的の付箋を探して表示・復元できます。</p></article>
+    <article class="card"><h3>WebView2拡張機能</h3><p>解凍済みChrome/Edge拡張フォルダをWebView2へInstallできます。Install HelpでProfileや拡張IDを確認できます。</p></article>
+    <article class="card"><h3>日本語/英語UI</h3><p>OS表示言語が日本語なら日本語、非日本語環境では英語へ自動フォールバックします。</p></article>
+  </section>
+  <div class="note">保存先は主に <code>%APPDATA%\MvSticky</code> です。大きな動画や音声を貼り付ける場合は、コピー容量に注意してください。</div>
+</main></body></html>
