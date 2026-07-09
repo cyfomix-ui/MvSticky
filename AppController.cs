@@ -129,6 +129,37 @@ public sealed class AppController : IDisposable
         }
     }
 
+    private void PlaceAllShownNotesBehind()
+    {
+        foreach (var pair in _windows.ToArray())
+        {
+            var note = _notes.FirstOrDefault(n => n.Id == pair.Key);
+            if (note is not null)
+            {
+                // 「全付箋を貼付け」は、常に前面指定も解除してデスクトップ寄りへ戻す。
+                note.Topmost = false;
+            }
+
+            var window = pair.Value;
+            if (window is null || !window.IsVisible)
+            {
+                continue;
+            }
+
+            try
+            {
+                window.Topmost = false;
+                window.PlaceBehindNormalWindows();
+            }
+            catch
+            {
+                // 背面化に失敗しても、他の付箋処理は続行する。
+            }
+        }
+
+        Save();
+    }
+
     private static WpfPoint ScreenPixelsToDips(int x, int y)
     {
         var scaleX = 1.0;
@@ -281,6 +312,7 @@ public sealed class AppController : IDisposable
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add("新規付箋", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(CreateNoteAboveTrayIcon));
         menu.Items.Add("全付箋を表示", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(ShowAllNotes));
+        menu.Items.Add("全付箋を貼付け", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(PlaceAllShownNotesBehind));
         menu.Items.Add("メインモニタに移動", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(MoveAllNotesToPrimaryMonitor));
         menu.Items.Add(new WinFormsToolStripSeparator());
 
@@ -392,7 +424,8 @@ public sealed class AppController : IDisposable
             ActivateNoteFromPalette,
             FlashNoteFromPalette,
             ShowNoteMiniPreview,
-            DeleteNoteFromPalette);
+            DeleteNoteFromPalette,
+            MoveNoteFromPalette);
 
         PlaceWindowAboveTray(window);
         window.Closed += (_, _) =>
@@ -438,6 +471,33 @@ public sealed class AppController : IDisposable
         {
             window.FlashPaletteHighlight(3);
         }
+    }
+
+    private void MoveNoteFromPalette(Guid noteId, double left, double top, bool commit)
+    {
+        var note = _notes.FirstOrDefault(n => n.Id == noteId);
+        if (note is null)
+        {
+            return;
+        }
+
+        note.Left = left;
+        note.Top = top;
+
+        // ドラッグ中はマップ側だけ軽く動かし、実ウィンドウと保存はDrop確定時だけ行う。
+        // 連続保存で付箋やWebView2が重くなるのを避ける。
+        if (!commit)
+        {
+            return;
+        }
+
+        if (_windows.TryGetValue(noteId, out var window))
+        {
+            window.Left = left;
+            window.Top = top;
+        }
+
+        Save();
     }
 
     private void ShowNoteMiniPreview(StickyNote note)
@@ -735,7 +795,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
-                Text = UiText.T("MvSticky v0.2.81\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.2.81\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
+                Text = UiText.T("MvSticky v0.2.97\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.2.97\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
             loaded.Add(first);

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.ObjectModel;
 
 namespace MvSticky.Models;
@@ -25,6 +25,7 @@ public sealed class StickyNote
     public double Height { get; set; } = 240;
     public double EditTextAreaHeight { get; set; } = 0;
     public double EditMediaAreaHeight { get; set; } = 0;
+    public int MediaCarouselIndex { get; set; } = 0;
     public bool IsUserSized { get; set; } = false;
     public bool Topmost { get; set; } = false;
     public bool IsEditMode { get; set; } = false;

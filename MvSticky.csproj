@@ -10,10 +10,10 @@
     <ApplicationIcon>Assets\MvSticky.ico</ApplicationIcon>
     <AssemblyName>MvSticky</AssemblyName>
     <RootNamespace>MvSticky</RootNamespace>
-    <Version>0.2.82</Version>
-    <AssemblyVersion>0.2.82.0</AssemblyVersion>
-    <FileVersion>0.2.82.0</FileVersion>
-    <InformationalVersion>0.2.82</InformationalVersion>
+    <Version>0.2.97</Version>
+    <AssemblyVersion>0.2.97.0</AssemblyVersion>
+    <FileVersion>0.2.97.0</FileVersion>
+    <InformationalVersion>0.2.97</InformationalVersion>
     <Company>Cyfomix</Company>
     <Authors>Kazu Matsu</Authors>
     <RepositoryUrl>https://github.com/cyfomix-ui/MvSticky</RepositoryUrl>

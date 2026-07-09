@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Linq;
+using System.Reflection;
 using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
@@ -22,10 +23,29 @@ public sealed class NotePaletteWindow : Window
     private readonly Action<Guid> _flashNote;
     private readonly Action<StickyNote> _showPreview;
     private readonly Action<Guid> _deleteNote;
+    private readonly Action<Guid, double, double, bool> _moveNote;
     private readonly Canvas _mapCanvas;
     private readonly ListBox _listBox;
     private readonly Dictionary<Guid, Border> _mapMarkers = new();
+    private readonly List<NotePaletteItem> _items;
     private Guid? _selectedNoteId;
+    private StickyNote? _draggingNote;
+    private Border? _draggingMarker;
+    private Point _dragStartMapPoint;
+    private Point _dragLastMapPoint;
+    private double _dragStartNoteLeft;
+    private double _dragStartNoteTop;
+    private double _dragPreviewLeft;
+    private double _dragPreviewTop;
+    private bool _isDraggingMarker;
+    private bool _endingMarkerDrag;
+    private double _mapScale = 1.0;
+    private double _mapVirtualLeft;
+    private double _mapVirtualTop;
+    private double _mapOffsetX;
+    private double _mapOffsetY;
+    private double _mapVirtualRight;
+    private double _mapVirtualBottom;
 
     private static readonly Brush WindowBackground = new SolidColorBrush(Color.FromRgb(22, 23, 28));
     private static readonly Brush PanelBackground = new SolidColorBrush(Color.FromRgb(34, 35, 42));
@@ -41,7 +61,8 @@ public sealed class NotePaletteWindow : Window
         Action<Guid> activateNote,
         Action<Guid> flashNote,
         Action<StickyNote> showPreview,
-        Action<Guid> deleteNote)
+        Action<Guid> deleteNote,
+        Action<Guid, double, double, bool> moveNote)
     {
         _notes = notes;
         _hoverNote = hoverNote;
@@ -49,8 +70,13 @@ public sealed class NotePaletteWindow : Window
         _flashNote = flashNote;
         _showPreview = showPreview;
         _deleteNote = deleteNote;
+        _moveNote = moveNote;
+        _items = _notes
+            .OrderByDescending(n => n.UpdatedAt)
+            .Select((n, i) => new NotePaletteItem(n, i + 1))
+            .ToList();
 
-        Title = "MvSticky 付箋パレット";
+        Title = GetWindowTitle();
         Width = 620;
         Height = 430;
         MinWidth = 460;
@@ -103,7 +129,7 @@ public sealed class NotePaletteWindow : Window
         };
         _listBox.Resources[typeof(ScrollBar)] = CreateSlimScrollBarStyle();
         _listBox.ItemTemplate = CreateItemTemplate();
-        _listBox.ItemsSource = _notes.OrderByDescending(n => n.UpdatedAt).Select(n => new NotePaletteItem(n)).ToList();
+        _listBox.ItemsSource = _items;
         _listBox.SelectionChanged += (_, _) =>
         {
             if (_listBox.SelectedItem is NotePaletteItem item)
@@ -120,21 +146,15 @@ public sealed class NotePaletteWindow : Window
                 Close();
             }
         };
-        _listBox.PreviewMouseMove += (_, e) =>
-        {
-            var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
-            if (item is not null)
-            {
-                SelectMapMarker(item.Id);
-            }
-        };
+        // v0.2.96: リスト上のマウス移動では実付箋側の強調を行わない。
+        // クリック時だけ実付箋側をオレンジ枠にすることで、マウス移動中の重い再描画を避ける。
         _listBox.PreviewMouseLeftButtonUp += (_, e) =>
         {
             var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
             if (item is not null)
             {
                 SelectMapMarker(item.Id);
-                _flashNote(item.Id);
+                _hoverNote(item.Id);
             }
         };
         _listBox.PreviewMouseRightButtonUp += (_, e) =>
@@ -147,8 +167,6 @@ public sealed class NotePaletteWindow : Window
                 e.Handled = true;
             }
         };
-        _listBox.MouseLeave += (_, _) => _hoverNote(null);
-
         Grid.SetRow(_listBox, 1);
         Grid.SetColumn(_listBox, 1);
         _listBox.Margin = new Thickness(8, 0, 0, 0);
@@ -160,6 +178,38 @@ public sealed class NotePaletteWindow : Window
         Loaded += (_, _) => RenderMap();
         SizeChanged += (_, _) => RenderMap();
         Closed += (_, _) => _hoverNote(null);
+    }
+
+    private static string GetWindowTitle()
+    {
+        var version = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(version))
+        {
+            var plusIndex = version.IndexOf('+');
+            if (plusIndex >= 0)
+            {
+                version = version[..plusIndex];
+            }
+
+            version = version.Trim();
+            if (version.StartsWith("v", StringComparison.OrdinalIgnoreCase))
+            {
+                version = version[1..].Trim();
+            }
+        }
+
+        var suffix = UiText.T("付箋パレット", "Note Palette");
+        return string.IsNullOrWhiteSpace(version)
+            ? "MvSticky " + suffix
+            : "MvSticky Ver " + version + " " + suffix;
     }
 
     private static Style CreateSlimScrollBarStyle()
@@ -203,8 +253,21 @@ public sealed class NotePaletteWindow : Window
         border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
 
+        var row = new FrameworkElementFactory(typeof(StackPanel));
+        row.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+
+        var index = new FrameworkElementFactory(typeof(TextBlock));
+        index.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.IndexText)));
+        index.SetValue(FrameworkElement.WidthProperty, 34.0);
+        index.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 6, 0));
+        index.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
+        index.SetValue(TextBlock.ForegroundProperty, OrangeAccent);
+        index.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
+        index.SetValue(TextBlock.TextAlignmentProperty, TextAlignment.Right);
+
         var stack = new FrameworkElementFactory(typeof(StackPanel));
         stack.SetValue(StackPanel.OrientationProperty, Orientation.Vertical);
+        stack.SetValue(FrameworkElement.WidthProperty, 155.0);
 
         var title = new FrameworkElementFactory(typeof(TextBlock));
         title.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.Title)));
@@ -220,7 +283,9 @@ public sealed class NotePaletteWindow : Window
 
         stack.AppendChild(title);
         stack.AppendChild(sub);
-        border.AppendChild(stack);
+        row.AppendChild(index);
+        row.AppendChild(stack);
+        border.AppendChild(row);
         template.VisualTree = border;
         return template;
     }
@@ -302,6 +367,10 @@ public sealed class NotePaletteWindow : Window
         var top = screens.Min(s => s.Top);
         var right = screens.Max(s => s.Right);
         var bottom = screens.Max(s => s.Bottom);
+        _mapVirtualLeft = left;
+        _mapVirtualTop = top;
+        _mapVirtualRight = right;
+        _mapVirtualBottom = bottom;
         var totalW = Math.Max(1, right - left);
         var totalH = Math.Max(1, bottom - top);
 
@@ -315,6 +384,9 @@ public sealed class NotePaletteWindow : Window
 
         var ox = (w - totalW * scale) / 2;
         var oy = (h - totalH * scale) / 2;
+        _mapScale = scale;
+        _mapOffsetX = ox;
+        _mapOffsetY = oy;
 
         foreach (var screen in screens)
         {
@@ -355,28 +427,105 @@ public sealed class NotePaletteWindow : Window
                 ToolTip = MakeTitle(note),
                 Tag = note.Id
             };
-            marker.MouseEnter += (_, _) => _hoverNote(note.Id);
-            marker.MouseLeave += (_, _) => _hoverNote(null);
+            // v0.2.96: マップ上のマウス移動/ホバーでは実付箋側を強調しない。
             marker.MouseLeftButtonDown += (_, e) =>
             {
                 SelectMapMarker(note.Id);
                 _showPreview(note);
+                _draggingNote = note;
+                _draggingMarker = marker;
+                _dragStartMapPoint = e.GetPosition(_mapCanvas);
+                _dragLastMapPoint = _dragStartMapPoint;
+                _dragStartNoteLeft = note.Left;
+                _dragStartNoteTop = note.Top;
+                _dragPreviewLeft = note.Left;
+                _dragPreviewTop = note.Top;
+                _isDraggingMarker = false;
+                _endingMarkerDrag = false;
+                marker.CaptureMouse();
+                e.Handled = true;
+            };
+            marker.MouseMove += (_, e) =>
+            {
+                if (_draggingNote is null || !ReferenceEquals(_draggingMarker, marker) || !marker.IsMouseCaptured)
+                {
+                    return;
+                }
+
+                var p = e.GetPosition(_mapCanvas);
+                _dragLastMapPoint = p;
+                var dx = p.X - _dragStartMapPoint.X;
+                var dy = p.Y - _dragStartMapPoint.Y;
+                if (!_isDraggingMarker && Math.Abs(dx) < 3 && Math.Abs(dy) < 3)
+                {
+                    return;
+                }
+
+                _isDraggingMarker = true;
+                MoveDraggedMarker(commit: false, p);
                 e.Handled = true;
             };
             marker.MouseLeftButtonUp += (_, e) =>
             {
-                if (e.ClickCount >= 2)
+                if (_draggingNote is not null && ReferenceEquals(_draggingMarker, marker))
                 {
-                    _activateNote(note.Id);
-                    Close();
+                    _endingMarkerDrag = true;
+                    _dragLastMapPoint = e.GetPosition(_mapCanvas);
+
+                    if (_isDraggingMarker)
+                    {
+                        MoveDraggedMarker(commit: true, _dragLastMapPoint);
+                    }
+                    else if (e.ClickCount >= 2)
+                    {
+                        _activateNote(note.Id);
+                        Close();
+                    }
+                    else
+                    {
+                        _hoverNote(note.Id);
+                    }
+
+                    if (marker.IsMouseCaptured)
+                    {
+                        marker.ReleaseMouseCapture();
+                    }
+
+                    ClearMarkerDragState();
+                    e.Handled = true;
+                    return;
                 }
+
                 e.Handled = true;
             };
             marker.MouseRightButtonUp += (_, e) =>
             {
                 SelectMapMarker(note.Id);
-                ShowPaletteItemContextMenu(new NotePaletteItem(note));
+                ShowPaletteItemContextMenu(_items.FirstOrDefault(x => x.Id == note.Id) ?? new NotePaletteItem(note, 0));
                 e.Handled = true;
+            };
+            marker.LostMouseCapture += (_, _) =>
+            {
+                if (!ReferenceEquals(_draggingMarker, marker))
+                {
+                    return;
+                }
+
+                // MouseLeftButtonUp側で既に確定済みの場合、LostMouseCaptureで二重保存しない。
+                // ここで再度実付箋移動/Saveを走らせると、2回目以降のD&Dで再描画やWebView2停止処理が重くなる原因になる。
+                if (_endingMarkerDrag)
+                {
+                    return;
+                }
+
+                // Escや外部要因でCaptureを失った場合は、安全側に倒してマップ上の仮移動だけ戻す。
+                if (_draggingNote is not null && _draggingMarker is not null)
+                {
+                    Canvas.SetLeft(_draggingMarker, _mapOffsetX + (_draggingNote.Left - _mapVirtualLeft) * _mapScale);
+                    Canvas.SetTop(_draggingMarker, _mapOffsetY + (_draggingNote.Top - _mapVirtualTop) * _mapScale);
+                }
+
+                ClearMarkerDragState();
             };
 
             // StickyNote.Left/Top/Width/Height はWPFのDIP座標。
@@ -386,6 +535,44 @@ public sealed class NotePaletteWindow : Window
             _mapMarkers[note.Id] = marker;
             _mapCanvas.Children.Add(marker);
         }
+    }
+
+    private void MoveDraggedMarker(bool commit, Point mapPoint)
+    {
+        if (_draggingNote is null || _draggingMarker is null || _mapScale <= 0)
+        {
+            return;
+        }
+
+        var newLeft = _dragStartNoteLeft + (mapPoint.X - _dragStartMapPoint.X) / _mapScale;
+        var newTop = _dragStartNoteTop + (mapPoint.Y - _dragStartMapPoint.Y) / _mapScale;
+
+        var maxLeft = Math.Max(_mapVirtualLeft, _mapVirtualRight - _draggingNote.Width);
+        var maxTop = Math.Max(_mapVirtualTop, _mapVirtualBottom - _draggingNote.Height);
+        newLeft = Math.Min(Math.Max(newLeft, _mapVirtualLeft), maxLeft);
+        newTop = Math.Min(Math.Max(newTop, _mapVirtualTop), maxTop);
+
+        _dragPreviewLeft = newLeft;
+        _dragPreviewTop = newTop;
+        Canvas.SetLeft(_draggingMarker, _mapOffsetX + (newLeft - _mapVirtualLeft) * _mapScale);
+        Canvas.SetTop(_draggingMarker, _mapOffsetY + (newTop - _mapVirtualTop) * _mapScale);
+
+        // ドラッグ中はNote本体を書き換えず、マップ上のMarkerだけ動かす。
+        // Drop確定時だけ実付箋と保存データへ反映する。
+        if (commit)
+        {
+            _moveNote(_draggingNote.Id, _dragPreviewLeft, _dragPreviewTop, true);
+            _draggingNote.Left = _dragPreviewLeft;
+            _draggingNote.Top = _dragPreviewTop;
+        }
+    }
+
+    private void ClearMarkerDragState()
+    {
+        _draggingNote = null;
+        _draggingMarker = null;
+        _isDraggingMarker = false;
+        _endingMarkerDrag = false;
     }
 
     private ScreenDipRect ToDipRect(WinFormsScreen screen)
@@ -471,12 +658,15 @@ public sealed class NotePaletteWindow : Window
     {
         public StickyNote Note { get; }
         public Guid Id => Note.Id;
+        public int Index { get; }
+        public string IndexText => Index.ToString(CultureInfo.InvariantCulture) + ".";
         public string Title { get; }
         public string Subtitle { get; }
 
-        public NotePaletteItem(StickyNote note)
+        public NotePaletteItem(StickyNote note, int index)
         {
             Note = note;
+            Index = index;
             Title = MakeTitle(note);
             var text = (note.Text ?? string.Empty).Replace("\r\n", " ").Replace("\n", " ").Trim();
             if (string.IsNullOrWhiteSpace(text))

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Runtime.InteropServices;
@@ -238,6 +238,7 @@ public static class UiText
         ["選択をコピー"] = "Copy selection",
         ["貼付け"] = "Paste",
         ["常に前面"] = "Always on top",
+        ["この付箋をキャプチャ"] = "Capture this note",
         ["この付箋を非表示"] = "Hide this note",
         ["添付元を開く"] = "Open attachment sources",
         ["付箋の色"] = "Note color",
@@ -263,6 +264,8 @@ public static class UiText
         ["緑"] = "Green",
         ["白"] = "White",
         ["プレビュー/開く"] = "Preview / Open",
+        ["全メディアを再生"] = "Play all media",
+        ["再生できるメディアファイルが見つかりません。"] = "No playable media files were found.",
         ["外部ブラウザで開く"] = "Open in external browser",
         ["現在表示を新規付箋へコピー"] = "Copy current view to new note",
         ["ブラウザを更新"] = "Refresh browser",
@@ -293,6 +296,11 @@ public static class UiText
         ["縦幅をリセット"] = "Reset height",
         ["サイズをリセット"] = "Reset size",
         ["中身の拡縮/位置をリセット"] = "Reset inner zoom / position",
+        ["格納メディアリスト"] = "Stored media list",
+        ["画像"] = "Image",
+        ["動画"] = "Video",
+        ["音楽"] = "Audio",
+        ["メディア"] = "Media",
         ["お気に入りに登録"] = "Add to favorites",
         ["左クリックで適用 / 右クリックでこの追加色を変更"] = "Left-click to apply / Right-click to edit this custom color",
         ["時刻指定アラーム"] = "Scheduled alarm",
@@ -461,6 +469,8 @@ public static class UiText
         ["一覧で『有効』と表示されている場合は、拡張機能自体はInstall済みです。効きが戻らない場合は『拡張機能を再適用』を押してください。"] = "If the list shows 'Enabled', the extension is installed. If it stops working, press 'Reapply extensions'.",
         ["Install Helpの表示に失敗しました。"] = "Failed to show Install Help.",
         ["コピーしました: "] = "Copied: ",
+        ["付箋キャプチャに失敗しました。"] = "Failed to capture this note.",
+        ["付箋をキャプチャしました。画像ファイルを保存し、パスをクリップボードへコピーしました。"] = "Captured this note. The image file was saved and its path was copied to the clipboard.",
         ["操作に失敗しました。"] = "Operation failed.",
         [" を外部ブラウザで開けませんでした。手動でChrome/Edgeのアドレスバーへ入力してください。"] = " could not be opened in an external browser. Enter it manually in the Chrome/Edge address bar."
     };

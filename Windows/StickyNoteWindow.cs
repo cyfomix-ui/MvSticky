@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Diagnostics;
@@ -160,9 +160,18 @@ public sealed class StickyNoteWindow : WpfWindow
     private NoteBlock? _mediaPanBlock;
     private FrameworkElement? _mediaPanElement;
     private Point _mediaPanStart;
+    private bool _mediaPanMoved;
     private double _mediaPanStartOffsetX;
     private double _mediaPanStartOffsetY;
     private MediaPlayer? _reminderMediaPlayer;
+    private DispatcherTimer? _mediaCarouselImageTimer;
+    private DispatcherTimer? _mediaCarouselProgressTimer;
+    private Guid? _carouselThumbDragBlockId;
+    private int _carouselThumbDragStartIndex = -1;
+    private Point _carouselThumbDragStartPoint;
+    private bool _carouselThumbDragStarted;
+    private const string CarouselDragBlockIdFormat = "MvSticky.MediaCarousel.BlockId";
+    private const string CarouselDragNoteIdFormat = "MvSticky.MediaCarousel.NoteId";
 
     public event EventHandler? NoteChanged;
     public event EventHandler? NoteDeleteRequested;
@@ -176,6 +185,21 @@ public sealed class StickyNoteWindow : WpfWindow
 
     [DllImport("user32.dll", SetLastError = true)]
     private static extern bool SetWindowPos(IntPtr hWnd, IntPtr hWndInsertAfter, int x, int y, int cx, int cy, uint flags);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out NativeRect lpRect);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+
+        public int Width => Math.Max(0, Right - Left);
+        public int Height => Math.Max(0, Bottom - Top);
+    }
 
     [DllImport("gdi32.dll", SetLastError = true)]
     private static extern bool DeleteObject(IntPtr hObject);
@@ -470,7 +494,18 @@ public sealed class StickyNoteWindow : WpfWindow
             }
             MarkChanged();
         };
-        Closing += (_, _) => FlushToModel();
+        Closing += (_, _) =>
+        {
+            // 終了時は再描画を伴う StopInlinePreview() を呼ばず、
+            // タイマーとWebView2だけを静かに止めて終了を優先する。
+            StopMediaCarouselTimers();
+            foreach (var block in _note.Blocks.ToList())
+            {
+                StopInlineBrowserForBlock(block.Id);
+            }
+            _inlinePreviewBlockId = null;
+            FlushToModel();
+        };
         Deactivated += (_, _) =>
         {
             if (_winFormsMenuOpen)
@@ -1191,6 +1226,7 @@ public sealed class StickyNoteWindow : WpfWindow
             _mediaPanBlock = block;
             _mediaPanElement = element;
             _mediaPanStart = e.GetPosition(this);
+            _mediaPanMoved = false;
             _mediaPanStartOffsetX = block.MediaOffsetX;
             _mediaPanStartOffsetY = block.MediaOffsetY;
             element.CaptureMouse();
@@ -1209,6 +1245,15 @@ public sealed class StickyNoteWindow : WpfWindow
             var dx = p.X - _mediaPanStart.X;
             var dy = p.Y - _mediaPanStart.Y;
 
+            // 小さなブレはクリックとして扱う。ここで即Handledしていたため、
+            // 画像/動画/音声のシングルクリックが親カードへ届かず、
+            // インライン再生/停止できない状態になっていた。
+            if (!_mediaPanMoved && Math.Abs(dx) < 5 && Math.Abs(dy) < 5)
+            {
+                return;
+            }
+
+            _mediaPanMoved = true;
             block.MediaOffsetX = Math.Clamp(_mediaPanStartOffsetX + dx, -4000, 4000);
             block.MediaOffsetY = Math.Clamp(_mediaPanStartOffsetY + dy, -4000, 4000);
             ApplyMediaViewportTransform(element, block);
@@ -1221,10 +1266,30 @@ public sealed class StickyNoteWindow : WpfWindow
         {
             if (_mediaPanBlock == block)
             {
-                element.ReleaseMouseCapture();
+                try
+                {
+                    element.ReleaseMouseCapture();
+                }
+                catch
+                {
+                }
+
+                var wasMoved = _mediaPanMoved;
                 _mediaPanBlock = null;
                 _mediaPanElement = null;
+                _mediaPanMoved = false;
+
+                if (wasMoved)
+                {
                     MarkChanged();
+                }
+                else
+                {
+                    // 非ブラウザメディア内部をクリックした場合も、カードクリックと同じく
+                    // シングルクリックでインライン表示/再生、再クリックで停止する。
+                    TryOpenPreview(block);
+                }
+
                 e.Handled = true;
             }
         };
@@ -1235,7 +1300,8 @@ public sealed class StickyNoteWindow : WpfWindow
             {
                 _mediaPanBlock = null;
                 _mediaPanElement = null;
-                }
+                _mediaPanMoved = false;
+            }
         };
     }
 
@@ -1612,7 +1678,9 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
+        StopMediaCarouselTimers();
         var blockId = _inlinePreviewBlockId.Value;
+        _inlinePreviewBlockId = null;
 
         // WebView2 は通常のWPF要素ではなく内部HWNDを持つため、
         // インライン表示を閉じるだけで RenderCards() へ進むと、
@@ -1630,11 +1698,48 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
+    private void CloseInlineBrowsersExcept(Guid? keepBlockId = null)
+    {
+        foreach (var urlBlock in _note.Blocks.Where(x => x.Type == NoteBlockType.Url && x.Id != keepBlockId).ToList())
+        {
+            if (urlBlock.BrowserInlineMode || _inlineBrowsers.ContainsKey(urlBlock.Id))
+            {
+                urlBlock.BrowserInlineMode = false;
+                StopInlineBrowserForBlock(urlBlock.Id);
+            }
+        }
+    }
+
+    private void CloseNonBrowserInlinePreview()
+    {
+        if (_inlinePreviewBlockId is Guid id &&
+            _note.Blocks.FirstOrDefault(x => x.Id == id) is NoteBlock block &&
+            block.Type != NoteBlockType.Url)
+        {
+            _inlinePreviewBlockId = null;
+        }
+    }
+
     private static bool IsTextInputElement(DependencyObject? source)
     {
         while (source is not null)
         {
             if (source is WpfTextBox)
+            {
+                return true;
+            }
+
+            source = VisualTreeHelper.GetParent(source);
+        }
+
+        return false;
+    }
+
+    private static bool IsInsideButtonElement(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is WpfButton)
             {
                 return true;
             }
@@ -1810,6 +1915,7 @@ public sealed class StickyNoteWindow : WpfWindow
         topmost.Checked = _note.Topmost;
         menu.Items.Add(topmost);
 
+        menu.Items.Add(CreateWinFormsMenuItem("この付箋をキャプチャ", CaptureThisNote));
         menu.Items.Add(CreateWinFormsMenuItem("この付箋を非表示", Hide));
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(CreateWinFormsMenuItem("添付元を開く", OpenAllExistingSources));
@@ -2092,11 +2198,105 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
+    private void CaptureThisNote()
+    {
+        try
+        {
+            var handle = new WpfInteropWindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero || !GetWindowRect(handle, out var rect) || rect.Width <= 0 || rect.Height <= 0)
+            {
+                MessageBox.Show(
+                    UiText.T("付箋キャプチャに失敗しました。", "Failed to capture this note."),
+                    "MvSticky",
+                    MessageBoxButton.OK,
+                    MessageBoxImage.Warning);
+                return;
+            }
+
+            var captureDir = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+                "MvSticky",
+                "NoteCaptures");
+            Directory.CreateDirectory(captureDir);
+
+            var safeTitle = string.IsNullOrWhiteSpace(_note.TitleText) ? "note" : _note.TitleText.Trim();
+            foreach (var c in Path.GetInvalidFileNameChars())
+            {
+                safeTitle = safeTitle.Replace(c, '_');
+            }
+
+            if (safeTitle.Length > 32)
+            {
+                safeTitle = safeTitle[..32];
+            }
+
+            var path = Path.Combine(
+                captureDir,
+                "MvSticky_note_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + "_" + safeTitle + ".png");
+
+            using (var bitmap = new DrawingBitmap(rect.Width, rect.Height))
+            {
+                using (var graphics = DrawingGraphics.FromImage(bitmap))
+                {
+                    graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
+                }
+
+                bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+
+                try
+                {
+                    var hBitmap = bitmap.GetHbitmap();
+                    try
+                    {
+                        var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                            hBitmap,
+                            IntPtr.Zero,
+                            Int32Rect.Empty,
+                            BitmapSizeOptions.FromEmptyOptions());
+                        source.Freeze();
+
+                        var data = new DataObject();
+                        data.SetData(WpfDataFormats.Bitmap, source);
+                        data.SetText(path);
+                        WpfClipboard.SetDataObject(data, true);
+                    }
+                    finally
+                    {
+                        DeleteObject(hBitmap);
+                    }
+                }
+                catch
+                {
+                    try { WpfClipboard.SetText(path); } catch { }
+                }
+            }
+
+            MessageBox.Show(
+                UiText.T("付箋をキャプチャしました。画像ファイルを保存し、パスをクリップボードへコピーしました。", "Captured this note. The image file was saved and its path was copied to the clipboard.") + Environment.NewLine + path,
+                "MvSticky",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            MessageBox.Show(
+                UiText.T("付箋キャプチャに失敗しました。", "Failed to capture this note.") + Environment.NewLine + ex.Message,
+                "MvSticky",
+                MessageBoxButton.OK,
+                MessageBoxImage.Warning);
+        }
+    }
+
     private void ShowBlockContextMenuWinForms(NoteBlock block)
     {
         var menu = CreateDarkWinFormsMenu();
 
         menu.Items.Add(CreateWinFormsMenuItem("プレビュー/開く", () => TryOpenPreview(block)));
+
+        if (IsCarouselMedia(block) && HasMediaCarousel())
+        {
+            menu.Items.Add(CreateWinFormsMenuItem("全メディアを再生", OpenAllCarouselMediaWithDefaultPlayer));
+        }
 
         if (block.Type == NoteBlockType.Url)
         {
@@ -2190,9 +2390,13 @@ public sealed class StickyNoteWindow : WpfWindow
         }));
 
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add(CreateWinFormsMenuItem("メディアを削除", () =>
+        menu.Items.Add(CreateWinFormsMenuItem("このメディアを削除", () =>
         {
             StopInlineBrowserForBlock(block.Id);
+            if (_inlinePreviewBlockId == block.Id)
+            {
+                _inlinePreviewBlockId = null;
+            }
             _note.Blocks.Remove(block);
             RenderCards();
             MarkChanged();
@@ -3405,9 +3609,26 @@ public sealed class StickyNoteWindow : WpfWindow
         return _note.EditTextAreaHeight >= 24 && _note.EditMediaAreaHeight >= 24;
     }
 
+    private bool HasBodyText()
+    {
+        return !string.IsNullOrWhiteSpace(_note.Text);
+    }
+
+    private bool ShouldMinimizeEmptyBodyTextArea(bool fillMediaMode)
+    {
+        return !fillMediaMode && _note.Blocks.Count > 0 && !HasBodyText();
+    }
+
     private bool ShouldUseSavedDisplaySplit(bool fillMediaMode)
     {
-        return !fillMediaMode && !_note.IsEditMode && _note.Blocks.Count > 0 && _note.IsUserSized && HasSavedEditPanelSplit();
+        // 本文が空の付箋では、過去に保存された本文/メディア比率に引きずられないようにする。
+        // タイトルだけ + メディアの付箋は、本文欄を最小化してメディアを上詰め表示する。
+        return !fillMediaMode
+            && !_note.IsEditMode
+            && _note.Blocks.Count > 0
+            && _note.IsUserSized
+            && HasSavedEditPanelSplit()
+            && HasBodyText();
     }
 
     private void ApplyTextMediaRows(bool edit, bool fillMediaMode)
@@ -3415,7 +3636,8 @@ public sealed class StickyNoteWindow : WpfWindow
         var hasMedia = _note.Blocks.Count > 0;
         var canSplit = hasMedia && !fillMediaMode;
         var useSavedSplit = HasSavedEditPanelSplit();
-        var useDisplaySplit = !edit && canSplit && _note.IsUserSized && useSavedSplit;
+        var minimizeEmptyBody = ShouldMinimizeEmptyBodyTextArea(fillMediaMode);
+        var useDisplaySplit = !edit && canSplit && _note.IsUserSized && useSavedSplit && !minimizeEmptyBody;
 
         _splitterRow.Height = edit && canSplit ? new GridLength(8) : new GridLength(0);
         _editPanelSplitter.Visibility = edit && canSplit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
@@ -3429,14 +3651,21 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
-        _textRow.MinHeight = edit || useDisplaySplit ? 44 : 0;
-        _cardsRow.MinHeight = canSplit && (edit || useDisplaySplit) ? 44 : 0;
+        _textRow.MinHeight = edit || useDisplaySplit ? 36 : 0;
+        _cardsRow.MinHeight = canSplit && (edit || useDisplaySplit || minimizeEmptyBody) ? 44 : 0;
 
         if (edit)
         {
             if (canSplit)
             {
-                if (useSavedSplit)
+                if (minimizeEmptyBody)
+                {
+                    // 本文が空なら、編集モードでも本文入力欄を1行ぶんに抑える。
+                    // 既存の保存済み比率が大きくても、メディア領域を上へ寄せる。
+                    _textRow.Height = new GridLength(44);
+                    _cardsRow.Height = new GridLength(1, GridUnitType.Star);
+                }
+                else if (useSavedSplit)
                 {
                     _textRow.Height = new GridLength(Math.Max(1, _note.EditTextAreaHeight), GridUnitType.Star);
                     _cardsRow.Height = new GridLength(Math.Max(1, _note.EditMediaAreaHeight), GridUnitType.Star);
@@ -3455,6 +3684,13 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
+        if (minimizeEmptyBody)
+        {
+            _textRow.Height = new GridLength(0);
+            _cardsRow.Height = GridLength.Auto;
+            return;
+        }
+
         if (useDisplaySplit)
         {
             _textRow.Height = new GridLength(Math.Max(1, _note.EditTextAreaHeight), GridUnitType.Star);
@@ -3468,10 +3704,15 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void UpdateCardsScrollerSizing(bool edit, bool fillMediaMode)
     {
+        var hasCarousel = HasMediaCarousel();
         if (fillMediaMode)
         {
             _cardsScroller.MaxHeight = Math.Max(160, (ActualHeight > 0 ? ActualHeight : _note.Height) - 24);
-            _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            _cardsScroller.VerticalScrollBarVisibility = hasCarousel ? ScrollBarVisibility.Disabled : ScrollBarVisibility.Auto;
+            if (hasCarousel)
+            {
+                ClampScrollOffsetForCarousel();
+            }
             return;
         }
 
@@ -3479,6 +3720,17 @@ public sealed class StickyNoteWindow : WpfWindow
         {
             _cardsScroller.MaxHeight = double.PositiveInfinity;
             _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Auto;
+            return;
+        }
+
+        if (hasCarousel)
+        {
+            // 複数メディア束では、外側ScrollViewerが上下に動くと上部操作バーが隠れ、
+            // 再生中のMediaElement再生成も増えて操作不能に近い重さになることがある。
+            // 外側は固定し、右側サムネール列だけを内部スクロールさせる。
+            _cardsScroller.MaxHeight = double.PositiveInfinity;
+            _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Disabled;
+            ClampScrollOffsetForCarousel();
             return;
         }
 
@@ -3507,8 +3759,20 @@ public sealed class StickyNoteWindow : WpfWindow
             return;
         }
 
-        _note.EditTextAreaHeight = Math.Round(textHeight, 1);
-        _note.EditMediaAreaHeight = Math.Round(mediaHeight, 1);
+        if (!HasBodyText())
+        {
+            // 本文が空の状態で大きな本文欄比率を保存すると、
+            // タイトルだけのメディア付箋が次回以降も下がって表示される。
+            // 空本文では最小本文欄として保存し、メディア領域を優先する。
+            _note.EditTextAreaHeight = 44;
+            _note.EditMediaAreaHeight = Math.Round(Math.Max(120, mediaHeight), 1);
+        }
+        else
+        {
+            _note.EditTextAreaHeight = Math.Round(textHeight, 1);
+            _note.EditMediaAreaHeight = Math.Round(mediaHeight, 1);
+        }
+
         _note.IsUserSized = true;
     }
 
@@ -3551,11 +3815,29 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void OnPreviewDragOver(object sender, WpfDragEventArgs e)
     {
+        if (IsInternalCarouselDrag(e.Data))
+        {
+            // Let the thumbnail item receive PreviewDragOver/PreviewDrop first.
+            // The bubbling DragOver/Drop handlers below will still block this from
+            // falling through to the normal external file/text drop path.
+            e.Effects = WpfDragDropEffects.Move;
+            return;
+        }
+
         OnDragOver(sender, e);
     }
 
     private void OnPreviewDrop(object sender, WpfDragEventArgs e)
     {
+        if (IsInternalCarouselDrag(e.Data))
+        {
+            // Do not handle the tunnel event here. The target thumbnail owns the
+            // actual reorder. If the drop misses a thumbnail, OnDrop will consume
+            // the internal drag so it will not be treated as a copied file/path.
+            e.Effects = WpfDragDropEffects.Move;
+            return;
+        }
+
         var wasEditMode = _note.IsEditMode;
         var added = ProcessDropData(e);
 
@@ -3576,6 +3858,13 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void OnDragOver(object sender, WpfDragEventArgs e)
     {
+        if (IsInternalCarouselDrag(e.Data))
+        {
+            e.Effects = WpfDragDropEffects.Move;
+            e.Handled = true;
+            return;
+        }
+
         if (e.Data.GetDataPresent(WpfDataFormats.FileDrop) || e.Data.GetDataPresent(WpfDataFormats.Text))
         {
             e.Effects = WpfDragDropEffects.Copy;
@@ -3589,6 +3878,13 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void OnDrop(object sender, WpfDragEventArgs e)
     {
+        if (IsInternalCarouselDrag(e.Data))
+        {
+            e.Effects = WpfDragDropEffects.Move;
+            e.Handled = true;
+            return;
+        }
+
         var added = ProcessDropData(e);
 
         if (added)
@@ -3601,7 +3897,7 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private bool ProcessDropData(WpfDragEventArgs e)
     {
-        if (_suppressInternalMediaDrop)
+        if (_suppressInternalMediaDrop || IsInternalCarouselDrag(e.Data))
         {
             return false;
         }
@@ -3758,20 +4054,396 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void RenderCards()
     {
+        StopMediaCarouselTimers();
+        ClampMediaCarouselIndex();
+
         _cardsPanel.Children.Clear();
         var fillMediaMode = HasFillMediaBlock();
         ApplyTextMediaRows(_note.IsEditMode, fillMediaMode);
         _cardsPanel.Margin = fillMediaMode ? new Thickness(0) : _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
         UpdateCardsScrollerSizing(_note.IsEditMode, fillMediaMode);
 
+        var carouselMedia = GetCarouselMediaBlocks().ToList();
+        var carouselRendered = false;
+
         foreach (var block in _note.Blocks.ToList())
         {
+            // ブラウザURLはカルーセル対象外。画像/動画/音楽が複数ある場合だけ1つのメディア束カードにまとめる。
+            if (carouselMedia.Count > 1 && IsCarouselMedia(block))
+            {
+                if (!carouselRendered)
+                {
+                    _cardsPanel.Children.Add(BuildMediaCarouselCard(carouselMedia));
+                    carouselRendered = true;
+                }
+
+                continue;
+            }
+
             // URLは付箋内WebView2表示を標準にしたため、自動サムネイル取得は行わない。
             // ここで隠しWebView2キャプチャを走らせると msedgewebview2 プロセスが増えやすい。
             _cardsPanel.Children.Add(BuildCard(block));
         }
 
+        if (carouselRendered)
+        {
+            ClampScrollOffsetForCarousel();
+        }
+
         AdjustViewHeightToMedia();
+    }
+
+    private static bool IsCarouselMedia(NoteBlock block)
+    {
+        // ブラウザURLは対象外。画像・動画・音楽だけを付箋内メディア束にまとめる。
+        return block.Type is NoteBlockType.Image or NoteBlockType.Video or NoteBlockType.Audio;
+    }
+
+    private IEnumerable<NoteBlock> GetCarouselMediaBlocks()
+    {
+        return _note.Blocks.Where(IsCarouselMedia);
+    }
+
+    private List<NoteBlock> GetCarouselMediaList()
+    {
+        return GetCarouselMediaBlocks().ToList();
+    }
+
+    private void OpenAllCarouselMediaWithDefaultPlayer()
+    {
+        var paths = GetCarouselMediaList()
+            .Select(GetPreferredExistingSource)
+            .Where(path => !string.IsNullOrWhiteSpace(path) && File.Exists(path))
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (paths.Count == 0)
+        {
+            MessageBox.Show(
+                UiText.T("再生できるメディアファイルが見つかりません。", "No playable media files were found."),
+                "MvSticky",
+                MessageBoxButton.OK,
+                MessageBoxImage.Information);
+            return;
+        }
+
+        try
+        {
+            var playlistPath = CreateCarouselPlaylistFile(paths);
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = playlistPath,
+                UseShellExecute = true
+            });
+        }
+        catch
+        {
+            // .m3u/.m3u8 に既定プレイヤーが関連付いていない場合は、各メディアを通常Openへフォールバック。
+            foreach (var path in paths)
+            {
+                OpenSource(path);
+            }
+        }
+    }
+
+    private static string CreateCarouselPlaylistFile(IReadOnlyList<string> paths)
+    {
+        var dir = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "MvSticky",
+            "Playlists");
+        Directory.CreateDirectory(dir);
+
+        var path = Path.Combine(dir, "MvSticky_media_" + DateTime.Now.ToString("yyyyMMdd_HHmmss", CultureInfo.InvariantCulture) + ".m3u8");
+        using var writer = new StreamWriter(path, false, new System.Text.UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
+        writer.WriteLine("#EXTM3U");
+        foreach (var mediaPath in paths)
+        {
+            writer.WriteLine("#EXTINF:-1," + Path.GetFileName(mediaPath));
+            writer.WriteLine(mediaPath);
+        }
+
+        return path;
+    }
+
+    private bool HasMediaCarousel()
+    {
+        // Count() で全走査せず、2件目があるかだけを見る。
+        return GetCarouselMediaBlocks().Skip(1).Any();
+    }
+
+    private void ResetCarouselOuterScroll()
+    {
+        if (!HasMediaCarousel())
+        {
+            return;
+        }
+
+        try
+        {
+            _cardsScroller.ScrollToTop();
+            _cardsScroller.ScrollToLeftEnd();
+        }
+        catch
+        {
+            // ScrollViewerの再計測中でも落とさない。
+        }
+    }
+
+    private void ClampScrollOffsetForCarousel()
+    {
+        if (!HasMediaCarousel())
+        {
+            return;
+        }
+
+        _ = Dispatcher.BeginInvoke(new Action(ResetCarouselOuterScroll), DispatcherPriority.Loaded);
+    }
+
+    private void ClampMediaCarouselIndex()
+    {
+        var list = _note.Blocks.Where(IsCarouselMedia).ToList();
+        var count = list.Count;
+        if (count <= 0)
+        {
+            _note.MediaCarouselIndex = 0;
+            return;
+        }
+
+        if (_inlinePreviewBlockId is Guid activeId)
+        {
+            var activeIndex = list.FindIndex(x => x.Id == activeId);
+            if (activeIndex >= 0)
+            {
+                _note.MediaCarouselIndex = activeIndex;
+            }
+        }
+
+        if (_note.MediaCarouselIndex < 0)
+        {
+            _note.MediaCarouselIndex = 0;
+        }
+        else if (_note.MediaCarouselIndex >= count)
+        {
+            _note.MediaCarouselIndex = count - 1;
+        }
+    }
+
+    private NoteBlock? GetCurrentCarouselMediaBlock()
+    {
+        var list = GetCarouselMediaList();
+        if (list.Count == 0)
+        {
+            return null;
+        }
+
+        ClampMediaCarouselIndex();
+        return list[Math.Clamp(_note.MediaCarouselIndex, 0, list.Count - 1)];
+    }
+
+    private void MoveMediaCarousel(int delta)
+    {
+        var list = GetCarouselMediaList();
+        if (list.Count == 0)
+        {
+            return;
+        }
+
+        var next = (_note.MediaCarouselIndex + delta) % list.Count;
+        if (next < 0)
+        {
+            next += list.Count;
+        }
+
+        SelectMediaCarouselIndex(next, startPlayback: true);
+    }
+
+    private void SelectMediaCarouselIndex(int index, bool startPlayback)
+    {
+        var list = GetCarouselMediaList();
+        if (list.Count == 0)
+        {
+            return;
+        }
+
+        var clamped = Math.Clamp(index, 0, list.Count - 1);
+        var block = list[clamped];
+        _note.MediaCarouselIndex = clamped;
+        _inlinePreviewBlockId = startPlayback ? block.Id : null;
+        RenderCards();
+        MarkChanged();
+    }
+
+    private void ReorderMediaCarousel(Guid draggedBlockId, int targetIndex)
+    {
+        var positions = _note.Blocks
+            .Select((block, index) => new { block, index })
+            .Where(x => IsCarouselMedia(x.block))
+            .ToList();
+        if (positions.Count <= 1)
+        {
+            return;
+        }
+
+        var sourceIndex = positions.FindIndex(x => x.block.Id == draggedBlockId);
+        if (sourceIndex < 0)
+        {
+            return;
+        }
+
+        var clampedTarget = Math.Clamp(targetIndex, 0, positions.Count - 1);
+        if (sourceIndex == clampedTarget)
+        {
+            SelectMediaCarouselIndex(clampedTarget, startPlayback: false);
+            return;
+        }
+
+        var ordered = positions.Select(x => x.block).ToList();
+        var moving = ordered[sourceIndex];
+        ordered.RemoveAt(sourceIndex);
+        if (clampedTarget > sourceIndex)
+        {
+            clampedTarget--;
+        }
+        clampedTarget = Math.Clamp(clampedTarget, 0, ordered.Count);
+        ordered.Insert(clampedTarget, moving);
+
+        for (var i = 0; i < positions.Count; i++)
+        {
+            _note.Blocks[positions[i].index] = ordered[i];
+        }
+
+        _note.MediaCarouselIndex = ordered.FindIndex(x => x.Id == draggedBlockId);
+        if (_note.MediaCarouselIndex < 0)
+        {
+            _note.MediaCarouselIndex = 0;
+        }
+
+        _inlinePreviewBlockId = draggedBlockId;
+        RenderCards();
+        MarkChanged();
+    }
+
+    private static bool TryGetCarouselDragBlockId(IDataObject data, Guid expectedNoteId, out Guid blockId)
+    {
+        blockId = Guid.Empty;
+        try
+        {
+            if (!data.GetDataPresent(CarouselDragBlockIdFormat) || !data.GetDataPresent(CarouselDragNoteIdFormat))
+            {
+                return false;
+            }
+
+            var noteText = data.GetData(CarouselDragNoteIdFormat) as string;
+            if (!Guid.TryParse(noteText, out var noteId) || noteId != expectedNoteId)
+            {
+                return false;
+            }
+
+            var blockText = data.GetData(CarouselDragBlockIdFormat) as string;
+            return Guid.TryParse(blockText, out blockId);
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private bool IsInternalCarouselDrag(IDataObject data)
+    {
+        return TryGetCarouselDragBlockId(data, _note.Id, out _);
+    }
+
+    private void ShowMediaCarouselListPopup(IReadOnlyList<NoteBlock> mediaBlocks)
+    {
+        if (mediaBlocks.Count == 0)
+        {
+            return;
+        }
+
+        var menu = CreateDarkWinFormsMenu();
+        menu.ShowCheckMargin = true;
+        for (var i = 0; i < mediaBlocks.Count; i++)
+        {
+            var index = i;
+            var block = mediaBlocks[i];
+            var source = GetPreferredDisplaySource(block);
+            var name = Path.GetFileName(source);
+            if (string.IsNullOrWhiteSpace(name))
+            {
+                name = source;
+            }
+
+            var label = $"{index + 1}/{mediaBlocks.Count}  {GetMediaKindLabel(block)}  {name}";
+            var item = CreateWinFormsMenuItem(label, () => SelectMediaCarouselIndex(index, startPlayback: true));
+            item.Checked = index == Math.Clamp(_note.MediaCarouselIndex, 0, mediaBlocks.Count - 1);
+            item.ToolTipText = source;
+            menu.Items.Add(item);
+        }
+
+        ShowDarkWinFormsMenu(menu);
+    }
+
+    private void StopMediaCarouselTimers()
+    {
+        try
+        {
+            _mediaCarouselImageTimer?.Stop();
+        }
+        catch
+        {
+        }
+
+        try
+        {
+            _mediaCarouselProgressTimer?.Stop();
+        }
+        catch
+        {
+        }
+
+        _mediaCarouselImageTimer = null;
+        _mediaCarouselProgressTimer = null;
+    }
+
+    private void StartMediaCarouselImageTimer(NoteBlock block, int mediaCount)
+    {
+        if (_note.IsEditMode || mediaCount <= 1 || _inlinePreviewBlockId != block.Id)
+        {
+            return;
+        }
+
+        _mediaCarouselImageTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromSeconds(3)
+        };
+        _mediaCarouselImageTimer.Tick += (_, _) =>
+        {
+            StopMediaCarouselTimers();
+            MoveMediaCarousel(1);
+        };
+        _mediaCarouselImageTimer.Start();
+    }
+
+    private static string GetMediaKindLabel(NoteBlock block)
+    {
+        return block.Type switch
+        {
+            NoteBlockType.Image => "画像",
+            NoteBlockType.Video => "動画",
+            NoteBlockType.Audio => "音楽",
+            _ => "メディア"
+        };
+    }
+
+    private static string FormatMediaTime(TimeSpan value)
+    {
+        if (value.TotalHours >= 1)
+        {
+            return value.ToString(@"hh\:mm\:ss", CultureInfo.InvariantCulture);
+        }
+
+        return value.ToString(@"mm\:ss", CultureInfo.InvariantCulture);
     }
 
     private double EstimateCardsHeight()
@@ -3781,13 +4453,32 @@ public sealed class StickyNoteWindow : WpfWindow
             return 0;
         }
 
+        var carouselMedia = GetCarouselMediaList();
+        var renderedCount = 0;
         var total = 0.0;
+        var carouselEstimated = false;
+
         foreach (var block in _note.Blocks)
         {
+            if (carouselMedia.Count > 1 && IsCarouselMedia(block))
+            {
+                if (!carouselEstimated)
+                {
+                    var current = GetCurrentCarouselMediaBlock() ?? block;
+                    var defaultHeight = GetCarouselDefaultMediaHeight(current, _inlinePreviewBlockId == current.Id);
+                    total += GetCarouselMediaFrameHeight(current, defaultHeight) + 44;
+                    renderedCount++;
+                    carouselEstimated = true;
+                }
+
+                continue;
+            }
+
             total += EstimateBlockHeight(block);
+            renderedCount++;
         }
 
-        return total + Math.Max(0, _note.Blocks.Count - 1) * 4;
+        return total + Math.Max(0, renderedCount - 1) * 4;
     }
 
     private double EstimateBlockHeight(NoteBlock block)
@@ -3957,7 +4648,9 @@ public sealed class StickyNoteWindow : WpfWindow
     private double GetMediaPreviewWidth()
     {
         var available = ActualWidth > 0 ? ActualWidth - 72 : _note.Width - 72;
-        return Math.Max(180, Math.Min(360, available));
+        // 付箋枠を横に広げた時、メディアも一緒に広がるようにする。
+        // 以前は最大360pxで止めていたが、v0.2.86以降は未指定メディアは付箋幅へ追従する。
+        return Math.Max(180, available);
     }
 
     private double GetMaxMediaWidth()
@@ -3984,6 +4677,51 @@ public sealed class StickyNoteWindow : WpfWindow
         return block.MediaWidth > 0
             ? Math.Clamp(block.MediaWidth, 120, max)
             : GetMediaPreviewWidth();
+    }
+
+    private double GetCarouselMediaFrameWidth(NoteBlock block)
+    {
+        if (block.MediaFillNote)
+        {
+            return GetFillMediaWidth();
+        }
+
+        // 複数メディア束は、明示的なメディア幅が残っていても付箋幅へ追従させる。
+        // 右側サムネール列を含めた外枠幅として使う。
+        return Math.Max(GetBlockMediaWidth(block), GetMaxMediaWidth());
+    }
+
+    private double GetCarouselMediaFrameHeight(NoteBlock block, double defaultHeight)
+    {
+        if (block.MediaFillNote)
+        {
+            return GetBlockMediaHeight(block, defaultHeight);
+        }
+
+        var explicitHeight = block.MediaHeight > 0 ? block.MediaHeight : defaultHeight;
+        var stretchHeight = explicitHeight;
+
+        // 複数メディア束は、外側ScrollViewerではなく実際の表示行に収まる高さへ合わせる。
+        // 以前は付箋全体の高さから大きく見積もり、外側ScrollViewerが勝手にスクロールして
+        // 上部の ◀ / n/N / ▶ / ☷ / ☰ 操作バーが隠れることがあった。
+        var scrollerHeight = _cardsScroller.ActualHeight;
+        if (!_note.IsEditMode && scrollerHeight > 100)
+        {
+            var controlBarAndMargins = block.MediaFillNote ? 30.0 : 44.0;
+            stretchHeight = Math.Max(defaultHeight, scrollerHeight - controlBarAndMargins);
+        }
+        else
+        {
+            var noteHeight = ActualHeight > 0 ? ActualHeight : _note.Height;
+            var titleHeight = EstimateTitleHeight();
+            var textHeight = EstimateTextHeight();
+            var topAndPadding = _note.IsEditMode ? 170.0 : 126.0;
+            stretchHeight = Math.Max(defaultHeight, noteHeight - titleHeight - textHeight - topAndPadding);
+        }
+
+        // ユーザー指定より利用可能領域が大きい場合だけ追従して伸ばす。
+        var baseHeight = Math.Max(explicitHeight, stretchHeight);
+        return Math.Clamp(baseHeight, 120, 900);
     }
 
     private double GetBlockMediaHeight(NoteBlock block, double defaultHeight)
@@ -4086,11 +4824,29 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private bool HasFillMediaBlock()
     {
-        return !_note.IsEditMode && _note.Blocks.Any(x => x.MediaFillNote && IsResizableMedia(x));
+        if (_note.IsEditMode)
+        {
+            return false;
+        }
+
+        var carouselMedia = GetCarouselMediaList();
+        if (carouselMedia.Count > 1)
+        {
+            return GetCurrentCarouselMediaBlock()?.MediaFillNote == true;
+        }
+
+        return _note.Blocks.Any(x => x.MediaFillNote && IsResizableMedia(x));
     }
 
     private NoteBlock? GetPrimaryFillMediaBlock()
     {
+        var carouselMedia = GetCarouselMediaList();
+        if (carouselMedia.Count > 1)
+        {
+            var current = GetCurrentCarouselMediaBlock();
+            return current?.MediaFillNote == true ? current : null;
+        }
+
         return _note.Blocks.FirstOrDefault(x => x.MediaFillNote && IsResizableMedia(x));
     }
 
@@ -4193,6 +4949,524 @@ public sealed class StickyNoteWindow : WpfWindow
         return button;
     }
 
+    private UIElement BuildMediaCarouselCard(IReadOnlyList<NoteBlock> mediaBlocks)
+    {
+        ClampMediaCarouselIndex();
+        var currentIndex = Math.Clamp(_note.MediaCarouselIndex, 0, mediaBlocks.Count - 1);
+        var block = mediaBlocks[currentIndex];
+        var isActive = _inlinePreviewBlockId == block.Id;
+        var compactFill = block.MediaFillNote && !_note.IsEditMode;
+
+        var border = new Border
+        {
+            Margin = compactFill ? new Thickness(0) : _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 2, 0, 0),
+            Padding = compactFill ? new Thickness(1) : new Thickness(6),
+            CornerRadius = compactFill ? new CornerRadius(1) : new CornerRadius(7),
+            BorderThickness = compactFill ? new Thickness(0) : new Thickness(1),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(90, 60, 50, 30)),
+            Background = compactFill
+                ? WpfBrushes.Transparent
+                : new SolidColorBrush(WpfColor.FromArgb(_note.IsEditMode ? (byte)72 : (byte)52, 255, 255, 255)),
+            Tag = block.Id
+        };
+
+        var root = new Grid();
+        root.RowDefinitions.Add(new RowDefinition { Height = compactFill ? new GridLength(24) : new GridLength(30) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var top = new Grid
+        {
+            Margin = compactFill ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 0, 4)
+        };
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
+
+        var prev = CreateCarouselArrowButton("◀", () => MoveMediaCarousel(-1));
+        Grid.SetColumn(prev, 0);
+        top.Children.Add(prev);
+
+        var displaySource = GetPreferredDisplaySource(block);
+        var title = string.IsNullOrWhiteSpace(block.Title) ? Path.GetFileName(displaySource) : block.Title;
+        if (!string.IsNullOrWhiteSpace(block.OriginalSource))
+        {
+            title = Path.GetFileName(block.OriginalSource);
+        }
+
+        var counter = new TextBlock
+        {
+            Text = $"{currentIndex + 1}/{mediaBlocks.Count}  {GetMediaKindLabel(block)}  {title}",
+            FontSize = compactFill ? 10 : Math.Max(10, GetCardFontSize() - 1),
+            FontWeight = FontWeights.SemiBold,
+            Foreground = MakeBrush(GetCardFontColor(), 255),
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = displaySource
+        };
+        Grid.SetColumn(counter, 1);
+        top.Children.Add(counter);
+
+        var next = CreateCarouselArrowButton("▶", () => MoveMediaCarousel(1));
+        Grid.SetColumn(next, 2);
+        top.Children.Add(next);
+
+        var listButton = CreateCarouselArrowButton("☷", () => ShowMediaCarouselListPopup(mediaBlocks));
+        listButton.ToolTip = UiText.T("格納メディアリスト", "Stored media list");
+        Grid.SetColumn(listButton, 3);
+        top.Children.Add(listButton);
+
+        var menuButton = CreateBlockMenuButton(block);
+        menuButton.Width = 30;
+        menuButton.Height = 23;
+        menuButton.Margin = new Thickness(0);
+        Grid.SetColumn(menuButton, 4);
+        top.Children.Add(menuButton);
+
+        Grid.SetRow(top, 0);
+        root.Children.Add(top);
+
+        var defaultHeight = GetCarouselDefaultMediaHeight(block, isActive);
+        var frameWidth = GetCarouselMediaFrameWidth(block);
+        var frameHeight = GetCarouselMediaFrameHeight(block, defaultHeight);
+        var thumbnailStripWidth = compactFill ? 82.0 : 104.0;
+        var previewWidth = mediaBlocks.Count > 1
+            ? Math.Max(160, frameWidth - thumbnailStripWidth - 8)
+            : frameWidth;
+
+        UIElement preview;
+        FrameworkElement? previewElement = null;
+        if (block.Type == NoteBlockType.Image && File.Exists(block.Source))
+        {
+            preview = CreateImageCardPreview(block, previewWidth, frameHeight)
+                      ?? CreateMissingMediaPanel("画像を表示できません", "🎨", blackBadgeText: true);
+            if (isActive)
+            {
+                StartMediaCarouselImageTimer(block, mediaBlocks.Count);
+            }
+        }
+        else if (block.Type == NoteBlockType.Video)
+        {
+            preview = CreateVideoCardPreview(block, isActive, previewWidth, frameHeight);
+        }
+        else if (block.Type == NoteBlockType.Audio)
+        {
+            preview = CreateAudioCardPreview(block, isActive, previewWidth, frameHeight);
+        }
+        else
+        {
+            preview = CreateFileCardPreview(block.Source, previewWidth, GetCardFontColor(), GetCardFontSize());
+        }
+
+        previewElement = preview as FrameworkElement;
+        var mediaContent = mediaBlocks.Count > 1
+            ? CreateMediaCarouselFrame(mediaBlocks, currentIndex, block, preview, frameWidth, frameHeight, thumbnailStripWidth, compactFill)
+            : preview;
+
+        Grid.SetRow(mediaContent, 1);
+        root.Children.Add(mediaContent);
+
+        if (ShouldShowMediaSizeResizeGrip(block, previewElement))
+        {
+            var sizePanel = new StackPanel { Orientation = WpfOrientation.Vertical };
+            // 編集モードではプレビュー直下に既存の横幅/縦幅グリップを並べる。
+            root.Children.Remove(mediaContent);
+            sizePanel.Children.Add(mediaContent);
+            sizePanel.Children.Add(CreateMediaWidthResizeGrip(block, previewElement!));
+            sizePanel.Children.Add(CreateMediaHeightResizeGrip(block, previewElement!, 0));
+            Grid.SetRow(sizePanel, 1);
+            root.Children.Add(sizePanel);
+        }
+
+        border.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(block);
+            e.Handled = true;
+        };
+
+        border.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (IsInsideButtonElement(e.OriginalSource as DependencyObject))
+            {
+                return;
+            }
+
+            if (e.ClickCount >= 2)
+            {
+                OpenBlockWithDefaultApp(block);
+                _dragMoved = false;
+                _dragBlock = null;
+                e.Handled = true;
+                return;
+            }
+
+            _dragStart = e.GetPosition(this);
+            _dragBlock = block;
+            _dragMoved = false;
+        };
+
+        border.PreviewMouseMove += (_, e) =>
+        {
+            if (_isMediaHeightResizing || _isMediaWidthResizing || _carouselThumbDragBlockId.HasValue || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
+            {
+                return;
+            }
+
+            var current = e.GetPosition(this);
+            var dx = Math.Abs(current.X - _dragStart.X);
+            var dy = Math.Abs(current.Y - _dragStart.Y);
+            if (dx < 8 && dy < 8)
+            {
+                return;
+            }
+
+            StartMediaDrag(border, block);
+            _dragBlock = null;
+            _dragCandidate = false;
+            _dragMoved = true;
+            e.Handled = true;
+        };
+
+        border.MouseLeftButtonUp += (_, e) =>
+        {
+            if (_isMediaHeightResizing || _isMediaWidthResizing)
+            {
+                e.Handled = true;
+                return;
+            }
+
+            if (!_dragMoved)
+            {
+                TryOpenPreview(block);
+                e.Handled = true;
+            }
+
+            _dragMoved = false;
+            _dragBlock = null;
+        };
+
+        border.Child = root;
+        return border;
+    }
+
+    private static double GetCarouselDefaultMediaHeight(NoteBlock block, bool isActive)
+    {
+        return block.Type switch
+        {
+            NoteBlockType.Image => 220,
+            NoteBlockType.Video => isActive ? 205 : 150,
+            NoteBlockType.Audio => isActive ? 170 : 132,
+            _ => 150
+        };
+    }
+
+    private UIElement CreateMediaCarouselFrame(
+        IReadOnlyList<NoteBlock> mediaBlocks,
+        int currentIndex,
+        NoteBlock currentBlock,
+        UIElement preview,
+        double frameWidth,
+        double frameHeight,
+        double thumbnailStripWidth,
+        bool compactFill)
+    {
+        var frame = new Border
+        {
+            Width = frameWidth,
+            Height = frameHeight,
+            Margin = compactFill ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            CornerRadius = new CornerRadius(compactFill ? 2 : 6),
+            BorderThickness = new Thickness(1),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(95, 255, 255, 255)),
+            Background = new SolidColorBrush(WpfColor.FromArgb(48, 0, 0, 0)),
+            ClipToBounds = true,
+            ToolTip = UiText.T("右側のサムネール一覧からメディアを選択できます", "Select media from the thumbnail list on the right")
+        };
+
+        var grid = new Grid();
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(thumbnailStripWidth) });
+
+        Grid.SetColumn(preview, 0);
+        grid.Children.Add(preview);
+
+        var strip = CreateMediaCarouselThumbnailStrip(mediaBlocks, currentIndex, frameHeight, thumbnailStripWidth);
+        Grid.SetColumn(strip, 1);
+        grid.Children.Add(strip);
+
+        frame.PreviewMouseRightButtonUp += (_, e) =>
+        {
+            ShowBlockContextMenuWinForms(currentBlock);
+            e.Handled = true;
+        };
+
+        frame.Child = grid;
+        return frame;
+    }
+
+    private UIElement CreateMediaCarouselThumbnailStrip(IReadOnlyList<NoteBlock> mediaBlocks, int currentIndex, double frameHeight, double stripWidth)
+    {
+        var scroll = new ScrollViewer
+        {
+            Width = stripWidth,
+            Height = frameHeight,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Background = new SolidColorBrush(WpfColor.FromArgb(74, 20, 20, 24)),
+            Padding = new Thickness(4, 4, 4, 4)
+        };
+
+        var panel = new StackPanel
+        {
+            Orientation = WpfOrientation.Vertical
+        };
+
+        for (var i = 0; i < mediaBlocks.Count; i++)
+        {
+            var index = i;
+            var block = mediaBlocks[i];
+            var item = CreateMediaCarouselThumbnailItem(block, index, mediaBlocks.Count, index == currentIndex, stripWidth - 16);
+            item.AllowDrop = true;
+            item.PreviewMouseLeftButtonDown += (_, e) =>
+            {
+                _dragBlock = null;
+                _dragCandidate = false;
+                _dragMoved = false;
+                _carouselThumbDragBlockId = block.Id;
+                _carouselThumbDragStartIndex = index;
+                _carouselThumbDragStartPoint = e.GetPosition(this);
+                _carouselThumbDragStarted = false;
+                item.CaptureMouse();
+                e.Handled = true;
+            };
+            item.PreviewMouseMove += (_, e) =>
+            {
+                if (_carouselThumbDragBlockId != block.Id || e.LeftButton != MouseButtonState.Pressed)
+                {
+                    return;
+                }
+
+                var current = e.GetPosition(this);
+                var dx = Math.Abs(current.X - _carouselThumbDragStartPoint.X);
+                var dy = Math.Abs(current.Y - _carouselThumbDragStartPoint.Y);
+                if (dx < 8 && dy < 8)
+                {
+                    return;
+                }
+
+                _carouselThumbDragStarted = true;
+                item.ReleaseMouseCapture();
+                var data = new DataObject();
+                data.SetData(CarouselDragBlockIdFormat, block.Id.ToString("D"));
+                data.SetData(CarouselDragNoteIdFormat, _note.Id.ToString("D"));
+                DragDrop.DoDragDrop(item, data, DragDropEffects.Move);
+                _carouselThumbDragBlockId = null;
+                _carouselThumbDragStartIndex = -1;
+                _carouselThumbDragStarted = false;
+                e.Handled = true;
+            };
+            item.PreviewMouseLeftButtonUp += (_, e) =>
+            {
+                item.ReleaseMouseCapture();
+                if (_carouselThumbDragBlockId == block.Id && !_carouselThumbDragStarted)
+                {
+                    SelectMediaCarouselIndex(index, startPlayback: true);
+                }
+
+                _carouselThumbDragBlockId = null;
+                _carouselThumbDragStartIndex = -1;
+                _carouselThumbDragStarted = false;
+                e.Handled = true;
+            };
+            item.PreviewDragOver += (_, e) =>
+            {
+                if (TryGetCarouselDragBlockId(e.Data, _note.Id, out var draggedId) && draggedId != block.Id)
+                {
+                    e.Effects = DragDropEffects.Move;
+                    e.Handled = true;
+                }
+            };
+            item.PreviewDrop += (_, e) =>
+            {
+                if (TryGetCarouselDragBlockId(e.Data, _note.Id, out var draggedId))
+                {
+                    var targetInsertIndex = index;
+                    if (item.ActualHeight > 0 && e.GetPosition(item).Y > item.ActualHeight / 2.0)
+                    {
+                        targetInsertIndex = index + 1;
+                    }
+
+                    ReorderMediaCarousel(draggedId, targetInsertIndex);
+                    e.Effects = DragDropEffects.Move;
+                    e.Handled = true;
+                }
+            };
+            item.PreviewMouseRightButtonUp += (_, e) =>
+            {
+                SelectMediaCarouselIndex(index, startPlayback: false);
+                ShowBlockContextMenuWinForms(block);
+                e.Handled = true;
+            };
+            panel.Children.Add(item);
+        }
+
+        scroll.Content = panel;
+        return scroll;
+    }
+
+    private Border CreateMediaCarouselThumbnailItem(NoteBlock block, int index, int total, bool selected, double width)
+    {
+        var source = GetPreferredDisplaySource(block);
+        var name = Path.GetFileName(source);
+        if (string.IsNullOrWhiteSpace(name))
+        {
+            name = source;
+        }
+
+        var item = new Border
+        {
+            Width = Math.Max(60, width),
+            Height = 82,
+            Margin = new Thickness(0, 0, 0, 6),
+            CornerRadius = new CornerRadius(5),
+            BorderThickness = new Thickness(selected ? 2 : 1),
+            BorderBrush = selected
+                ? new SolidColorBrush(WpfColor.FromRgb(255, 174, 66))
+                : new SolidColorBrush(WpfColor.FromArgb(115, 255, 255, 255)),
+            Background = new SolidColorBrush(selected ? WpfColor.FromArgb(110, 255, 174, 66) : WpfColor.FromArgb(58, 255, 255, 255)),
+            ToolTip = $"{index + 1}/{total}  {GetMediaKindLabel(block)}\n{source}",
+            Cursor = Cursors.Hand
+        };
+
+        var grid = new Grid
+        {
+            ClipToBounds = true
+        };
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(19) });
+
+        var visual = CreateMediaCarouselThumbnailVisual(block);
+        Grid.SetRow(visual, 0);
+        grid.Children.Add(visual);
+
+        var label = new TextBlock
+        {
+            Text = $"{index + 1}. {Path.GetFileNameWithoutExtension(name)}",
+            FontSize = 9,
+            Foreground = WpfBrushes.White,
+            Background = new SolidColorBrush(WpfColor.FromArgb(150, 0, 0, 0)),
+            Padding = new Thickness(3, 1, 3, 1),
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            VerticalAlignment = WpfVerticalAlignment.Stretch
+        };
+        Grid.SetRow(label, 1);
+        grid.Children.Add(label);
+
+        item.Child = grid;
+        return item;
+    }
+
+    private UIElement CreateMediaCarouselThumbnailVisual(NoteBlock block)
+    {
+        try
+        {
+            if (block.Type == NoteBlockType.Image && File.Exists(block.Source))
+            {
+                var bi = new BitmapImage();
+                bi.BeginInit();
+                bi.CacheOption = BitmapCacheOption.OnLoad;
+                bi.UriSource = new Uri(block.Source, UriKind.Absolute);
+                bi.DecodePixelWidth = 160;
+                bi.EndInit();
+                bi.Freeze();
+
+                return new WpfImage
+                {
+                    Source = bi,
+                    Stretch = Stretch.UniformToFill,
+                    HorizontalAlignment = WpfHorizontalAlignment.Stretch,
+                    VerticalAlignment = WpfVerticalAlignment.Stretch,
+                    ClipToBounds = true
+                };
+            }
+
+            if (block.Type == NoteBlockType.Video)
+            {
+                var thumb = TryCreateShellThumbnailImage(block.Source, width: 160, height: 100);
+                if (thumb is not null)
+                {
+                    return thumb;
+                }
+            }
+
+            if (block.Type == NoteBlockType.Audio)
+            {
+                var art = TryCreateAudioArtworkImage(block.Source);
+                if (art is not null)
+                {
+                    return art;
+                }
+            }
+        }
+        catch
+        {
+            // サムネール生成に失敗してもフォールバック表示へ進む。
+        }
+
+        var fallback = new Grid
+        {
+            Background = new SolidColorBrush(WpfColor.FromRgb(32, 34, 38))
+        };
+        fallback.Children.Add(new TextBlock
+        {
+            Text = block.Type switch
+            {
+                NoteBlockType.Image => "IMG",
+                NoteBlockType.Video => "MOV",
+                NoteBlockType.Audio => "♪",
+                _ => "MEDIA"
+            },
+            FontSize = block.Type == NoteBlockType.Audio ? 22 : 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = new SolidColorBrush(WpfColor.FromArgb(230, 255, 255, 255)),
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            VerticalAlignment = WpfVerticalAlignment.Center
+        });
+        return fallback;
+    }
+
+    private WpfButton CreateCarouselArrowButton(string text, Action action)
+    {
+        var button = new WpfButton
+        {
+            Content = text,
+            Width = 30,
+            Height = 23,
+            Padding = new Thickness(0),
+            FontSize = 13,
+            FontWeight = FontWeights.SemiBold,
+            Background = new SolidColorBrush(WpfColor.FromArgb(210, 24, 24, 28)),
+            Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(180, 230, 230, 235)),
+            BorderThickness = new Thickness(1),
+            Focusable = false
+        };
+
+        button.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            action();
+            e.Handled = true;
+        };
+        button.Click += (_, e) =>
+        {
+            // キーボード操作やテーマ差でClickだけ来た場合の保険。
+            action();
+            e.Handled = true;
+        };
+        return button;
+    }
+
     private UIElement BuildCard(NoteBlock block)
     {
         var compactFill = block.MediaFillNote && !_note.IsEditMode;
@@ -4244,23 +5518,20 @@ public sealed class StickyNoteWindow : WpfWindow
         }
 
         var heavyInlineUrl = block.Type == NoteBlockType.Url && IsHeavyInlineBrowserUrl(block.Source);
-        if (block.Type == NoteBlockType.Url)
+        if (block.Type == NoteBlockType.Url && heavyInlineUrl)
         {
-            if (heavyInlineUrl)
-            {
-                block.BrowserThumbnailMode = true;
-                block.BrowserInlineMode = false;
-                StopInlineBrowserForBlock(block.Id);
-            }
-            else
-            {
-                block.BrowserThumbnailMode = false;
-                block.BrowserInlineMode = true;
-                _inlinePreviewBlockId = block.Id;
-            }
+            block.BrowserThumbnailMode = true;
+            block.BrowserInlineMode = false;
+            StopInlineBrowserForBlock(block.Id);
         }
 
-        var inline = block.Type == NoteBlockType.Url ? !heavyInlineUrl : _inlinePreviewBlockId == block.Id;
+        // URLカードを描画するたびにBrowserInlineMode/_inlinePreviewBlockIdを強制ONにすると、
+        // 画像・動画・音声をクリックしても直後の再描画でURL側がアクティブに戻り、
+        // メディアのシングルクリック再生/停止が効かなくなる。
+        // ここでは保存済み状態だけを参照し、状態変更はTryOpenPreview/メニュー操作側で行う。
+        var inline = block.Type == NoteBlockType.Url
+            ? !heavyInlineUrl && block.BrowserInlineMode
+            : _inlinePreviewBlockId == block.Id;
         FrameworkElement? mediaPreviewElement = null;
         double mediaPreviewHeightOffset = 0.0;
 
@@ -4351,6 +5622,11 @@ public sealed class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseLeftButtonDown += (_, e) =>
         {
+            if (IsInsideButtonElement(e.OriginalSource as DependencyObject))
+            {
+                return;
+            }
+
             if (e.ClickCount >= 2)
             {
                 OpenBlockWithDefaultApp(block);
@@ -4367,7 +5643,7 @@ public sealed class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseMove += (_, e) =>
         {
-            if (_isMediaHeightResizing || _isMediaWidthResizing || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
+            if (_isMediaHeightResizing || _isMediaWidthResizing || _carouselThumbDragBlockId.HasValue || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
             {
                 return;
             }
@@ -4405,7 +5681,7 @@ public sealed class StickyNoteWindow : WpfWindow
             _dragBlock = null;
         };
 
-        if (block.Type == NoteBlockType.Url)
+        if (IsResizableMedia(block))
         {
             var menuButton = CreateBlockMenuButton(block);
             Panel.SetZIndex(menuButton, 100);
@@ -4771,7 +6047,7 @@ public sealed class StickyNoteWindow : WpfWindow
 
         menu.Items.Add(new WpfSeparator());
 
-        var remove = new WpfMenuItem { Header = "メディアを削除" };
+        var remove = new WpfMenuItem { Header = "このメディアを削除" };
         remove.Click += (_, _) =>
         {
             _note.Blocks.Remove(block);
@@ -5036,6 +6312,18 @@ public sealed class StickyNoteWindow : WpfWindow
                 return;
             }
 
+            var isCurrentInline = block.BrowserInlineMode;
+            if (isCurrentInline)
+            {
+                block.BrowserInlineMode = false;
+                StopInlineBrowserForBlock(block.Id);
+                RenderCards();
+                MarkChanged();
+                return;
+            }
+
+            CloseInlineBrowsersExcept(block.Id);
+            CloseNonBrowserInlinePreview();
             block.BrowserThumbnailMode = false;
             block.BrowserInlineMode = true;
             _inlinePreviewBlockId = block.Id;
@@ -5049,8 +6337,19 @@ public sealed class StickyNoteWindow : WpfWindow
             block.Type == NoteBlockType.Video ||
             block.Type == NoteBlockType.Audio)
         {
-            _inlinePreviewBlockId = _inlinePreviewBlockId == block.Id ? null : block.Id;
+            var opening = _inlinePreviewBlockId != block.Id;
+            if (opening)
+            {
+                CloseInlineBrowsersExcept();
+                _inlinePreviewBlockId = block.Id;
+            }
+            else
+            {
+                _inlinePreviewBlockId = null;
+            }
+
             RenderCards();
+            MarkChanged();
             return;
         }
 
@@ -5153,9 +6452,17 @@ public sealed class StickyNoteWindow : WpfWindow
         if (inlinePreview && File.Exists(source))
         {
             var media = CreateInlineMediaElement(source, isAudioOnly: false);
+            var progress = CreateMediaProgressText();
             media.MediaEnded += (_, _) =>
             {
-                ResetVideoThumbnail(center, source);
+                if (GetCarouselMediaList().Count > 1 && _inlinePreviewBlockId == block.Id)
+                {
+                    Dispatcher.BeginInvoke(new Action(() => MoveMediaCarousel(1)));
+                }
+                else
+                {
+                    ResetVideoThumbnail(center, source);
+                }
             };
             media.MediaFailed += (_, _) =>
             {
@@ -5165,6 +6472,8 @@ public sealed class StickyNoteWindow : WpfWindow
                 AddVideoThumbnailOverlays(center, source, showPlay: true);
             };
             center.Children.Add(media);
+            center.Children.Add(progress);
+            SetupMediaProgressTimer(media, progress);
         }
         else
         {
@@ -5359,11 +6668,21 @@ public sealed class StickyNoteWindow : WpfWindow
         if (inlinePreview && File.Exists(source))
         {
             var media = CreateInlineMediaElement(source, isAudioOnly: true);
+            var progress = CreateMediaProgressText();
+            media.MediaEnded += (_, _) =>
+            {
+                if (GetCarouselMediaList().Count > 1 && _inlinePreviewBlockId == block.Id)
+                {
+                    Dispatcher.BeginInvoke(new Action(() => MoveMediaCarousel(1)));
+                }
+            };
             media.MediaFailed += (_, _) =>
             {
                 grid.Children.Add(CreateInlineMessage("この音声は再生できません"));
             };
             grid.Children.Add(media);
+            grid.Children.Add(progress);
+            SetupMediaProgressTimer(media, progress);
         }
 
         grid.Children.Add(CreateMediaModeBadge(block));
@@ -6332,6 +7651,49 @@ public sealed class StickyNoteWindow : WpfWindow
         return root;
     }
 
+    private static TextBlock CreateMediaProgressText()
+    {
+        return new TextBlock
+        {
+            Text = "00:00/--:--",
+            FontSize = 12,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = WpfBrushes.White,
+            Background = new SolidColorBrush(WpfColor.FromArgb(150, 0, 0, 0)),
+            HorizontalAlignment = WpfHorizontalAlignment.Left,
+            VerticalAlignment = WpfVerticalAlignment.Bottom,
+            Margin = new Thickness(8, 0, 0, 7),
+            Padding = new Thickness(6, 2, 6, 2)
+        };
+    }
+
+    private void SetupMediaProgressTimer(WpfMediaElement media, TextBlock progressText)
+    {
+        void UpdateText()
+        {
+            try
+            {
+                var pos = media.Position;
+                var dur = media.NaturalDuration.HasTimeSpan ? media.NaturalDuration.TimeSpan : TimeSpan.Zero;
+                progressText.Text = dur > TimeSpan.Zero
+                    ? $"{FormatMediaTime(pos)}/{FormatMediaTime(dur)}"
+                    : $"{FormatMediaTime(pos)}/--:--";
+            }
+            catch
+            {
+                progressText.Text = "00:00/--:--";
+            }
+        }
+
+        media.MediaOpened += (_, _) => UpdateText();
+        _mediaCarouselProgressTimer = new DispatcherTimer
+        {
+            Interval = TimeSpan.FromMilliseconds(350)
+        };
+        _mediaCarouselProgressTimer.Tick += (_, _) => UpdateText();
+        _mediaCarouselProgressTimer.Start();
+    }
+
     private static WpfMediaElement CreateInlineMediaElement(string source, bool isAudioOnly)
     {
         var media = new WpfMediaElement
@@ -6433,20 +7795,29 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private static UIElement CreateFilmStrip(double height)
     {
-        var panel = new StackPanel
+        // v0.2.90: 動画カードを縦に伸ばした時、シネマ穴が上下で足りなく見えないように、
+        // StackPanelの固定Margin積み上げではなくUniformGridで高さ全体へ均等配置する。
+        // 旧式より概ね2コマ前後多く出る密度にして、上下端まで自然に埋める。
+        var safeHeight = Math.Max(80.0, height);
+        var holeCount = Math.Max(7, (int)Math.Floor(safeHeight / 22.0) + 1);
+
+        var panel = new UniformGrid
         {
+            Rows = holeCount,
+            Columns = 1,
             Background = new SolidColorBrush(WpfColor.FromRgb(16, 17, 19)),
             VerticalAlignment = WpfVerticalAlignment.Stretch
         };
 
-        var holeCount = Math.Max(5, (int)Math.Floor(height / 24.0));
         for (var i = 0; i < holeCount; i++)
         {
             panel.Children.Add(new Border
             {
                 Width = 8,
                 Height = 8,
-                Margin = new Thickness(6, 7, 6, 4),
+                Margin = new Thickness(6, 2, 6, 2),
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
+                VerticalAlignment = WpfVerticalAlignment.Center,
                 Background = new SolidColorBrush(WpfColor.FromArgb(185, 255, 255, 255)),
                 CornerRadius = new CornerRadius(1)
             });
