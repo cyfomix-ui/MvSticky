@@ -7,3 +7,5 @@ Assets/*.png~
 *.zip
 _OldSource/
 MvSticky_worklog_*.md
+docs/_Worker/
+docs/_WorkHistory/
