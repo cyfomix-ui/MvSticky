@@ -2,7 +2,7 @@
 
 **MvSticky** は、Windows 11 向けのタスクトレイ常駐型メディア付箋アプリです。通常のテキスト付箋に加えて、画像・動画・音声・PDF・Markdown・URLブラウザをデスクトップ上の付箋へまとめて貼り付けられます。
 
-> Current version: **v0.2.97**
+> Current version: **v0.3.14**
 
 [English README](README.en.md)
 
@@ -220,3 +220,100 @@ MvStickyの `拡張機能を管理` → `InstallHelp` から、Chrome / EdgeのP
 - トレイ右クリックメニューの `全付箋を表示` の下に `全付箋を貼付け` を追加しました。
 - `全付箋を貼付け` は、現在表示中の付箋をまとめて通常ウィンドウの背面側へ戻します。
 - 後面化時は `常に前面` 状態も解除し、デスクトップに貼り付いた付箋として扱いやすくしました。
+
+## v0.2.99 context menu / font colors / note buttons
+
+- Tightened WinForms context submenus so child menus appear closer to their parent item.
+- Changed the default font color presets to black, blue, red, green, cyan, yellow, gray, and white.
+- Added `_` hide and `×` delete buttons to the upper-right of each note.
+- Reorganized the URL media context menu.
+- Added browser-specific open commands for Chrome, Edge, and Firefox.
+- Removed loop display from the URL media menu.
+
+
+## v0.2.99 コンパクト角丸メニュー / サブメニュー隙間調整
+
+- 付箋右上の `_` / `×` などのヘッダーボタンを約20%小さくしました。
+- ヘッダーボタンの枠を角丸にしました。
+- WinForms系右クリックメニューを約20%コンパクトにしました。
+- WinForms系メニューに角丸Regionを適用し、枠線も角丸描画へ寄せました。
+- WPF系右クリックメニューも少しコンパクトにしました。
+- 右側へ開くサブメニューをさらに親メニューへ寄せ、隙間が出にくいよう調整しました。
+
+## v0.3.00 context menu titles / clipboard paste / delete forever
+
+- Ctrl+V paste handling now catches media-like clipboard payloads at the note window preview-key level, so copied files, images, URLs, and local media paths can be pasted into a note even while the title/body editor has focus.
+- Note delete confirmation now provides Delete, Delete forever, and Cancel. Delete keeps the deleted-note history; Delete forever removes the note without adding it to history.
+- WinForms note/media context menus now include title rows. Submenus such as note color, font, font family, font size, font color, browser-open, and media-size also include title rows.
+- URL media context menu was reordered to the requested browser workflow and loop display was removed from URL menus.
+- Audio media context menu was reorganized with Play, Play note media, Preview/Open, full-display toggle, size settings, copy/path actions, source folders, and delete.
+
+
+
+## v0.3.02 NoteBlockType buildfix
+
+- Fixed a build error in `StickyNoteWindow.cs` where `NoteBlockType.Pdf` and `NoteBlockType.Markdown` were referenced even though PDF and Markdown attachments are represented as `NoteBlockType.File`.
+- Media context menu titles now detect PDF / Markdown from the file extension when the block type is `File`.
+- Version metadata was updated to display `MvSticky Ver 0.3.02`.
+
+
+## v0.3.03 付箋マップD&D安定化
+
+- 付箋マップ上の付箋枠D&Dを軽量化しました。
+- ドラッグ中は `Canvas.Left/Top` を連続更新せず、`RenderTransform` による仮移動だけを行います。
+- Drop確定後に、MouseCapture解放後のDispatcherタイミングで実付箋移動と保存を行うようにしました。
+- ドラッグ中の `RenderMap()` 再描画を抑止し、2回目以降のD&Dで重くなる/不安定になる問題を抑制しました。
+- クリック時のみミニプレビュー表示を行い、ドラッグ開始時の重いプレビュー更新を避けるようにしました。
+- バージョン表示を `MvSticky Ver 0.3.03` に更新しました。
+
+
+## v0.3.05 WebView2ブラウザ更新/拡大率/自動更新抑止
+
+- F5 / 更新ボタン / URLメニューのブラウザ更新が、付箋カードではなく付箋内WebView2本体をReloadするように修正しました。
+- URLバーのホームボタン右側にブラウザ内更新ボタン `↻` を追加しました。
+- WebView2が白画面で残る/サイズ変更後に表示される症状を抑えるため、表示枠のLoaded/SizeChanged時にWebView2サイズを再同期します。
+- ブラウザ拡大率を付箋データの `MediaZoom` として維持し、URLバー上に `100%` のように表示します。
+- YouTube等でページ内の video/audio が再生中の場合、定期更新で再生を壊さないように自動更新をスキップします。
+- バージョン表示を `MvSticky Ver 0.3.05` に更新しました。
+
+
+## v0.3.05 WebView2更新状態表示/再生中更新抑止改善
+
+- 付箋内ブラウザの更新状態表示を `更新 HH:mm:ss → 次回 HH:mm:ss` 相当に変更しました。
+- 更新間隔が未指定の場合は、次回更新欄に前回更新と同じ時刻を表示します。
+- URLバーの `更新` / `↻` ボタンは、ループ更新中は太字の黄色、定期更新のみの場合は太字の緑で表示します。
+- YouTube等の `video` / `audio` 再生検出を少し強化し、自動更新抑止時は直近状態として表示に反映します。
+- WebView2の白画面対策として、表示枠のLoaded/SizeChanged後に複数回レイアウト再同期を行うようにしました。
+- バージョン表示を `MvSticky Ver 0.3.05` に更新しました。
+
+## v0.3.07 Tesseract OCR連携
+
+- 画像メディア右クリックメニューにOCR機能を追加しました。
+  - `OCRしてクリップボードへコピー`
+  - `OCR結果を表示`
+  - `OCR設定 / Install確認`
+- OCRエンジンは外部 `tesseract.exe` を呼び出す方式です。
+- 既定言語は `jpn+eng` です。
+- OCR設定画面では `tesseract.exe` の検出、パス指定、利用可能言語の確認、Install Helpを表示できます。
+- OCR結果はクリップボードへコピーできます。
+- バージョン表示を `MvSticky Ver 0.3.07` に更新しました。
+
+
+
+## v0.3.07
+- URL、音楽、動画、画像、MD/PDF、付箋の右クリックメニューを用途別に整理しました。
+- Markdownの「ページ毎に画像表示」を追加しました。PDFはWebView2 PDFビューアーで展開表示します。
+- 画像OCR機能は画像メニュー内のOCRサブメニューに保持しました。
+
+
+## v0.3.10
+- Bottom-left resize grip now uses a horizontally mirrored native dotted grip, matching the bottom-right corner.
+
+
+## v0.3.14
+- Fixed the bottom-left resize grip visual and replaced the theme-dependent mirrored native grip with an explicit mirrored dot pattern.
+
+## v0.3.14
+- MD/PDFの「ページ毎に画像表示」で生成した各ページを、現在の付箋へ画像メディアとして追加します。
+- 追加後は右側のサムネイル一覧から各ページを選択できます。
+- Markdownは内蔵処理でPNG化し、PDFはpdftoppm.exe（Poppler）が見つかる場合にPNG化します。

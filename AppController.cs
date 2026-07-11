@@ -33,6 +33,7 @@ using WinFormsControl = System.Windows.Forms.Control;
 using WinFormsNotifyIcon = System.Windows.Forms.NotifyIcon;
 using WinFormsScreen = System.Windows.Forms.Screen;
 using WinFormsSystemInformation = System.Windows.Forms.SystemInformation;
+using WinFormsTimer = System.Windows.Forms.Timer;
 using WinFormsToolStripSeparator = System.Windows.Forms.ToolStripSeparator;
 
 namespace MvSticky;
@@ -57,6 +58,7 @@ public sealed class AppController : IDisposable
     private readonly ObservableCollection<StickyNote> _notes = new();
     private readonly Dictionary<Guid, StickyNoteWindow> _windows = new();
     private readonly WinFormsNotifyIcon _trayIcon;
+    private WinFormsTimer? _traySingleClickTimer;
     private AppSettings _settings;
     private bool _isExiting;
     private IntPtr _mouseHookHandle = IntPtr.Zero;
@@ -71,6 +73,13 @@ public sealed class AppController : IDisposable
     private const int WhMouseLl = 14;
     private const int WmLButtonDown = 0x0201;
     private const int GaRoot = 2;
+
+    private enum DeleteNoteChoice
+    {
+        Cancel,
+        DeleteToHistory,
+        DeleteForever
+    }
 
     public AppController(bool suppressWelcomeNote = false)
     {
@@ -224,9 +233,10 @@ public sealed class AppController : IDisposable
         UiText.ApplyToToolStrip(menu);
         menu.BackColor = DrawingColor.FromArgb(24, 24, 28);
         menu.ForeColor = DrawingColor.WhiteSmoke;
-        menu.Font = new DrawingFont("Yu Gothic UI", 10.5f, DrawingFontStyle.Regular);
+        menu.Font = new DrawingFont("Yu Gothic UI", 8.5f, DrawingFontStyle.Regular);
         menu.ShowImageMargin = false;
         menu.Renderer = new DarkToolStripRenderer();
+        AttachRoundedWinFormsMenuRegion(menu);
 
         foreach (System.Windows.Forms.ToolStripItem item in menu.Items)
         {
@@ -238,19 +248,79 @@ public sealed class AppController : IDisposable
     {
         item.BackColor = DrawingColor.FromArgb(24, 24, 28);
         item.ForeColor = item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166);
-        item.Font = new DrawingFont("Yu Gothic UI", 10.5f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
-        item.Padding = new System.Windows.Forms.Padding(8, 4, 8, 4);
+        item.Font = new DrawingFont("Yu Gothic UI", 8.5f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
+        item.Padding = new System.Windows.Forms.Padding(6, 2, 6, 2);
 
         if (item is System.Windows.Forms.ToolStripMenuItem menuItem)
         {
             menuItem.DropDown.BackColor = DrawingColor.FromArgb(24, 24, 28);
             menuItem.DropDown.ForeColor = DrawingColor.WhiteSmoke;
             menuItem.DropDown.Renderer = new DarkToolStripRenderer();
+            AttachRoundedWinFormsMenuRegion(menuItem.DropDown);
             foreach (System.Windows.Forms.ToolStripItem child in menuItem.DropDownItems)
             {
                 StyleDarkToolStripItem(child);
             }
         }
+    }
+
+    private static void AttachRoundedWinFormsMenuRegion(System.Windows.Forms.ToolStripDropDown menu)
+    {
+        if (Equals(menu.Tag, "MvStickyRoundedMenuAttached"))
+        {
+            return;
+        }
+
+        menu.Tag = "MvStickyRoundedMenuAttached";
+        menu.Opened += (_, _) => ApplyRoundedWinFormsMenuRegion(menu);
+        menu.SizeChanged += (_, _) => ApplyRoundedWinFormsMenuRegion(menu);
+        menu.Closed += (_, _) =>
+        {
+            try
+            {
+                menu.Region?.Dispose();
+                menu.Region = null;
+            }
+            catch
+            {
+            }
+        };
+    }
+
+    private static void ApplyRoundedWinFormsMenuRegion(System.Windows.Forms.ToolStripDropDown menu)
+    {
+        try
+        {
+            if (menu.Width <= 0 || menu.Height <= 0)
+            {
+                return;
+            }
+
+            using var path = CreateRoundedRectanglePath(new System.Drawing.Rectangle(0, 0, menu.Width, menu.Height), 8);
+            var oldRegion = menu.Region;
+            menu.Region = new System.Drawing.Region(path);
+            oldRegion?.Dispose();
+        }
+        catch
+        {
+        }
+    }
+
+    private static System.Drawing.Drawing2D.GraphicsPath CreateRoundedRectanglePath(System.Drawing.Rectangle rect, int radius)
+    {
+        var path = new System.Drawing.Drawing2D.GraphicsPath();
+        var diameter = Math.Max(1, radius * 2);
+        var arc = new System.Drawing.Rectangle(rect.Location, new System.Drawing.Size(diameter, diameter));
+
+        path.AddArc(arc, 180, 90);
+        arc.X = rect.Right - diameter;
+        path.AddArc(arc, 270, 90);
+        arc.Y = rect.Bottom - diameter;
+        path.AddArc(arc, 0, 90);
+        arc.X = rect.Left;
+        path.AddArc(arc, 90, 90);
+        path.CloseFigure();
+        return path;
     }
 
     private sealed class DarkToolStripRenderer : System.Windows.Forms.ToolStripProfessionalRenderer
@@ -285,7 +355,9 @@ public sealed class AppController : IDisposable
         {
             using var pen = new DrawingPen(DrawingColor.FromArgb(78, 82, 96));
             var rect = new System.Drawing.Rectangle(0, 0, e.ToolStrip.Width - 1, e.ToolStrip.Height - 1);
-            e.Graphics.DrawRectangle(pen, rect);
+            using var path = CreateRoundedRectanglePath(rect, 8);
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.DrawPath(pen, path);
         }
     }
 
@@ -355,14 +427,35 @@ public sealed class AppController : IDisposable
             ContextMenuStrip = menu,
             Visible = true
         };
+        _traySingleClickTimer = new WinFormsTimer
+        {
+            Interval = Math.Max(120, WinFormsSystemInformation.DoubleClickTime + 40)
+        };
+        _traySingleClickTimer.Tick += (_, _) =>
+        {
+            _traySingleClickTimer?.Stop();
+            WpfApplication.Current.Dispatcher.BeginInvoke(ShowNotePalette);
+        };
+
         icon.MouseClick += (_, e) =>
         {
-            if (e.Button == System.Windows.Forms.MouseButtons.Left)
+            if (e.Button != System.Windows.Forms.MouseButtons.Left)
             {
-                WpfApplication.Current.Dispatcher.Invoke(ShowNotePalette);
+                return;
             }
+
+            // NotifyIcon はダブルクリック時にも先に MouseClick を通知するため、
+            // シングルクリック処理をダブルクリック判定時間だけ保留する。
+            _traySingleClickTimer?.Stop();
+            _traySingleClickTimer?.Start();
         };
-        icon.DoubleClick += (_, _) => WpfApplication.Current.Dispatcher.Invoke(CreateNoteAboveTrayIcon);
+        icon.DoubleClick += (_, _) =>
+        {
+            // ダブルクリック時は保留中の付箋マップ表示を必ず取り消し、
+            // 新規付箋だけを作成する。
+            _traySingleClickTimer?.Stop();
+            WpfApplication.Current.Dispatcher.BeginInvoke(CreateNoteAboveTrayIcon);
+        };
         return icon;
     }
 
@@ -795,7 +888,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
-                Text = UiText.T("MvSticky v0.2.97\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.2.97\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
+                Text = UiText.T("MvSticky v0.3.08\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.08\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
             loaded.Add(first);
@@ -886,23 +979,101 @@ public sealed class AppController : IDisposable
         DeleteNote(noteId);
     }
 
+
+    private static DeleteNoteChoice ShowDeleteNoteDialog(WpfWindow owner)
+    {
+        var dialog = new WpfWindow
+        {
+            Title = "MvSticky",
+            Width = 430,
+            Height = 210,
+            WindowStartupLocation = System.Windows.WindowStartupLocation.CenterOwner,
+            ResizeMode = System.Windows.ResizeMode.NoResize,
+            ShowInTaskbar = false,
+            Owner = owner,
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(30, 30, 34))
+        };
+
+        var root = new System.Windows.Controls.Grid
+        {
+            Margin = new System.Windows.Thickness(16)
+        };
+        root.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = new System.Windows.GridLength(1, System.Windows.GridUnitType.Star) });
+        root.RowDefinitions.Add(new System.Windows.Controls.RowDefinition { Height = System.Windows.GridLength.Auto });
+
+        var message = new System.Windows.Controls.TextBlock
+        {
+            Text = UiText.T("この付箋を削除しますか？\n通常削除なら『削除付箋履歴』から復元できます。\n『完全に削除』は履歴へ残しません。", "Delete this note?\nNormal deletion can be restored from Deleted note history.\n'Delete forever' will not keep history."),
+            Foreground = System.Windows.Media.Brushes.WhiteSmoke,
+            TextWrapping = System.Windows.TextWrapping.Wrap,
+            FontSize = 14,
+            VerticalAlignment = System.Windows.VerticalAlignment.Center
+        };
+        System.Windows.Controls.Grid.SetRow(message, 0);
+        root.Children.Add(message);
+
+        var buttons = new System.Windows.Controls.StackPanel
+        {
+            Orientation = System.Windows.Controls.Orientation.Horizontal,
+            HorizontalAlignment = System.Windows.HorizontalAlignment.Right,
+            Margin = new System.Windows.Thickness(0, 14, 0, 0)
+        };
+
+        DeleteNoteChoice choice = DeleteNoteChoice.Cancel;
+
+        System.Windows.Controls.Button MakeButton(string text, DeleteNoteChoice value, bool danger = false)
+        {
+            var button = new System.Windows.Controls.Button
+            {
+                Content = text,
+                MinWidth = danger ? 112 : 88,
+                Height = 32,
+                Margin = new System.Windows.Thickness(8, 0, 0, 0),
+                Padding = new System.Windows.Thickness(10, 2, 10, 2),
+                Background = new System.Windows.Media.SolidColorBrush(danger ? System.Windows.Media.Color.FromRgb(95, 28, 34) : System.Windows.Media.Color.FromRgb(45, 48, 58)),
+                Foreground = System.Windows.Media.Brushes.WhiteSmoke,
+                BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(105, 110, 128))
+            };
+            button.Click += (_, _) =>
+            {
+                choice = value;
+                dialog.DialogResult = true;
+                dialog.Close();
+            };
+            return button;
+        }
+
+        buttons.Children.Add(MakeButton(UiText.T("削除", "Delete"), DeleteNoteChoice.DeleteToHistory));
+        buttons.Children.Add(MakeButton(UiText.T("完全に削除", "Delete forever"), DeleteNoteChoice.DeleteForever, danger: true));
+        buttons.Children.Add(MakeButton(UiText.T("キャンセル", "Cancel"), DeleteNoteChoice.Cancel));
+        System.Windows.Controls.Grid.SetRow(buttons, 1);
+        root.Children.Add(buttons);
+
+        dialog.Content = root;
+        dialog.ShowDialog();
+        return choice;
+    }
+
     private void DeleteNote(Guid noteId)
     {
         if (!_windows.TryGetValue(noteId, out var window)) return;
-        var result = WpfMessageBox.Show(UiText.T("この付箋を削除しますか？\n削除後は『削除付箋履歴』から復元できます。", "Delete this note?\nAfter deletion, you can restore it from Deleted note history."), "MvSticky", WpfMessageBoxButton.YesNo, WpfMessageBoxImage.Question);
-        if (result != WpfMessageBoxResult.Yes) return;
+        var choice = ShowDeleteNoteDialog(window);
+        if (choice == DeleteNoteChoice.Cancel) return;
 
         window.FlushToModel();
         var note = _notes.FirstOrDefault(n => n.Id == noteId);
         if (note is not null)
         {
-            try
+            if (choice == DeleteNoteChoice.DeleteToHistory)
             {
-                _deletedNoteStore.Add(note);
-            }
-            catch
-            {
-                // 履歴保存に失敗しても、削除操作自体は従来通り継続する。
+                try
+                {
+                    _deletedNoteStore.Add(note);
+                }
+                catch
+                {
+                    // 履歴保存に失敗しても、削除操作自体は従来通り継続する。
+                }
             }
 
             _notes.Remove(note);
@@ -1200,6 +1371,9 @@ public sealed class AppController : IDisposable
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
         UninstallDesktopTripleClickHook();
+        _traySingleClickTimer?.Stop();
+        _traySingleClickTimer?.Dispose();
+        _traySingleClickTimer = null;
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
         WpfApplication.Current.Shutdown();
@@ -1214,6 +1388,9 @@ public sealed class AppController : IDisposable
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
         UninstallDesktopTripleClickHook();
+        _traySingleClickTimer?.Stop();
+        _traySingleClickTimer?.Dispose();
+        _traySingleClickTimer = null;
         _trayIcon.Visible = false;
         _trayIcon.Dispose();
     }

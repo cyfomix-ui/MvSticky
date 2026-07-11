@@ -39,6 +39,7 @@ public sealed class NotePaletteWindow : Window
     private double _dragPreviewTop;
     private bool _isDraggingMarker;
     private bool _endingMarkerDrag;
+    private TranslateTransform? _draggingMarkerTransform;
     private double _mapScale = 1.0;
     private double _mapVirtualLeft;
     private double _mapVirtualTop;
@@ -351,6 +352,14 @@ public sealed class NotePaletteWindow : Window
             return;
         }
 
+        // マップ上の付箋枠D&D中に再描画でChildrenを作り直すと、
+        // MouseCapture喪失・二重確定・重い再描画の原因になるため、
+        // ドラッグ中のRenderMapはスキップする。
+        if (_draggingNote is not null)
+        {
+            return;
+        }
+
         _mapCanvas.Children.Clear();
         _mapMarkers.Clear();
 
@@ -431,7 +440,6 @@ public sealed class NotePaletteWindow : Window
             marker.MouseLeftButtonDown += (_, e) =>
             {
                 SelectMapMarker(note.Id);
-                _showPreview(note);
                 _draggingNote = note;
                 _draggingMarker = marker;
                 _dragStartMapPoint = e.GetPosition(_mapCanvas);
@@ -442,6 +450,8 @@ public sealed class NotePaletteWindow : Window
                 _dragPreviewTop = note.Top;
                 _isDraggingMarker = false;
                 _endingMarkerDrag = false;
+                _draggingMarkerTransform = new TranslateTransform();
+                marker.RenderTransform = _draggingMarkerTransform;
                 marker.CaptureMouse();
                 e.Handled = true;
             };
@@ -456,13 +466,13 @@ public sealed class NotePaletteWindow : Window
                 _dragLastMapPoint = p;
                 var dx = p.X - _dragStartMapPoint.X;
                 var dy = p.Y - _dragStartMapPoint.Y;
-                if (!_isDraggingMarker && Math.Abs(dx) < 3 && Math.Abs(dy) < 3)
+                if (!_isDraggingMarker && Math.Abs(dx) < 4 && Math.Abs(dy) < 4)
                 {
                     return;
                 }
 
                 _isDraggingMarker = true;
-                MoveDraggedMarker(commit: false, p);
+                UpdateDraggedMarkerPreview(p);
                 e.Handled = true;
             };
             marker.MouseLeftButtonUp += (_, e) =>
@@ -471,27 +481,59 @@ public sealed class NotePaletteWindow : Window
                 {
                     _endingMarkerDrag = true;
                     _dragLastMapPoint = e.GetPosition(_mapCanvas);
+                    var wasDragging = _isDraggingMarker;
+                    var clickedNoteId = note.Id;
+                    var clickedNote = note;
 
-                    if (_isDraggingMarker)
+                    if (wasDragging)
                     {
-                        MoveDraggedMarker(commit: true, _dragLastMapPoint);
+                        UpdateDraggedMarkerPreview(_dragLastMapPoint);
                     }
-                    else if (e.ClickCount >= 2)
-                    {
-                        _activateNote(note.Id);
-                        Close();
-                    }
-                    else
-                    {
-                        _hoverNote(note.Id);
-                    }
+
+                    var finalLeft = _dragPreviewLeft;
+                    var finalTop = _dragPreviewTop;
 
                     if (marker.IsMouseCaptured)
                     {
                         marker.ReleaseMouseCapture();
                     }
 
-                    ClearMarkerDragState();
+                    if (wasDragging)
+                    {
+                        CommitDraggedMarkerVisual(marker, finalLeft, finalTop);
+                        ClearMarkerDragState();
+
+                        // 実付箋ウィンドウの移動と保存は、MouseCapture解放後に遅延実行する。
+                        // ここで同期的に実付箋を動かすと、WebView2/MediaElementを含む付箋の再レイアウトと
+                        // マップ側の入力処理が重なり、2回目以降のD&Dで重くなることがある。
+                        Dispatcher.BeginInvoke(new Action(() =>
+                        {
+                            try
+                            {
+                                _moveNote(clickedNoteId, finalLeft, finalTop, true);
+                                clickedNote.Left = finalLeft;
+                                clickedNote.Top = finalTop;
+                            }
+                            catch
+                            {
+                                // マップ操作でアプリ全体が落ちないよう、移動確定時の例外は握りつぶす。
+                                // 次回RenderMap時に保存済み位置へ戻る。
+                            }
+                        }));
+                    }
+                    else if (e.ClickCount >= 2)
+                    {
+                        ClearMarkerDragState();
+                        _activateNote(clickedNoteId);
+                        Close();
+                    }
+                    else
+                    {
+                        ClearMarkerDragState();
+                        _hoverNote(clickedNoteId);
+                        _showPreview(clickedNote);
+                    }
+
                     e.Handled = true;
                     return;
                 }
@@ -519,10 +561,9 @@ public sealed class NotePaletteWindow : Window
                 }
 
                 // Escや外部要因でCaptureを失った場合は、安全側に倒してマップ上の仮移動だけ戻す。
-                if (_draggingNote is not null && _draggingMarker is not null)
+                if (_draggingMarker is not null)
                 {
-                    Canvas.SetLeft(_draggingMarker, _mapOffsetX + (_draggingNote.Left - _mapVirtualLeft) * _mapScale);
-                    Canvas.SetTop(_draggingMarker, _mapOffsetY + (_draggingNote.Top - _mapVirtualTop) * _mapScale);
+                    _draggingMarker.RenderTransform = null;
                 }
 
                 ClearMarkerDragState();
@@ -537,7 +578,7 @@ public sealed class NotePaletteWindow : Window
         }
     }
 
-    private void MoveDraggedMarker(bool commit, Point mapPoint)
+    private void UpdateDraggedMarkerPreview(Point mapPoint)
     {
         if (_draggingNote is null || _draggingMarker is null || _mapScale <= 0)
         {
@@ -554,23 +595,35 @@ public sealed class NotePaletteWindow : Window
 
         _dragPreviewLeft = newLeft;
         _dragPreviewTop = newTop;
-        Canvas.SetLeft(_draggingMarker, _mapOffsetX + (newLeft - _mapVirtualLeft) * _mapScale);
-        Canvas.SetTop(_draggingMarker, _mapOffsetY + (newTop - _mapVirtualTop) * _mapScale);
 
-        // ドラッグ中はNote本体を書き換えず、マップ上のMarkerだけ動かす。
-        // Drop確定時だけ実付箋と保存データへ反映する。
-        if (commit)
+        // ドラッグ中はCanvas.Left/Topを書き換えず、軽いRenderTransformだけで仮移動する。
+        // Canvas上の再レイアウトを連発しないため、付箋数が多い環境でも重くなりにくい。
+        var dx = (newLeft - _dragStartNoteLeft) * _mapScale;
+        var dy = (newTop - _dragStartNoteTop) * _mapScale;
+        if (_draggingMarkerTransform is not null)
         {
-            _moveNote(_draggingNote.Id, _dragPreviewLeft, _dragPreviewTop, true);
-            _draggingNote.Left = _dragPreviewLeft;
-            _draggingNote.Top = _dragPreviewTop;
+            _draggingMarkerTransform.X = dx;
+            _draggingMarkerTransform.Y = dy;
         }
+    }
+
+    private void CommitDraggedMarkerVisual(Border marker, double left, double top)
+    {
+        marker.RenderTransform = null;
+        Canvas.SetLeft(marker, _mapOffsetX + (left - _mapVirtualLeft) * _mapScale);
+        Canvas.SetTop(marker, _mapOffsetY + (top - _mapVirtualTop) * _mapScale);
     }
 
     private void ClearMarkerDragState()
     {
+        if (_draggingMarker is not null)
+        {
+            _draggingMarker.RenderTransform = null;
+        }
+
         _draggingNote = null;
         _draggingMarker = null;
+        _draggingMarkerTransform = null;
         _isDraggingMarker = false;
         _endingMarkerDrag = false;
     }

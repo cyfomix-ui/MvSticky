@@ -19,6 +19,7 @@ public sealed class NoteBlock
     public string Title { get; set; } = string.Empty;
     public string BrowserThumbnailPath { get; set; } = string.Empty;
     public DateTime? BrowserLastRefreshAt { get; set; }
+    public DateTime? BrowserLastAutoRefreshSkippedAt { get; set; }
     public int BrowserRefreshMinutes { get; set; } = 0;
     public bool BrowserShowTimer { get; set; } = false;
     public bool BrowserLoopEnabled { get; set; } = false;

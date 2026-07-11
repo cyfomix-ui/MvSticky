@@ -2,7 +2,7 @@
 
 **MvSticky** is a tray-resident media sticky note app for Windows 11. In addition to regular text notes, it can place images, videos, audio files, PDFs, Markdown files, and inline WebView2 browser panels directly on desktop sticky notes.
 
-> Current version: **v0.2.97**
+> Current version: **v0.3.14**
 
 [日本語 README](README.ja.md)
 
@@ -217,3 +217,106 @@ No license has been set yet. Add a `LICENSE` file before public release.
 - Added `Stick all notes behind` under `Show all notes` in the tray context menu.
 - The command sends all currently shown sticky note windows behind normal application windows.
 - It also clears `Always on top` for those notes so they behave more like desktop-attached notes.
+
+## v0.2.99 context menu / font colors / note buttons
+
+- Tightened WinForms context submenus so child menus appear closer to their parent item.
+- Changed the default font color presets to black, blue, red, green, cyan, yellow, gray, and white.
+- Added `_` hide and `×` delete buttons to the upper-right of each note.
+- Reorganized the URL media context menu.
+- Added browser-specific open commands for Chrome, Edge, and Firefox.
+- Removed loop display from the URL media menu.
+
+
+## v0.2.99 compact rounded menus / tighter submenu
+
+- Made note header buttons about 20% smaller.
+- Added rounded corners to the note header buttons.
+- Made WinForms context menus about 20% more compact.
+- Applied rounded regions and rounded border drawing to WinForms context menus.
+- Made WPF context menus slightly more compact.
+- Adjusted right-side submenu positions so submenus appear closer to their parent menu.
+
+## v0.3.00 context menu titles / clipboard paste / delete forever
+
+- Ctrl+V paste handling now catches media-like clipboard payloads at the note window preview-key level, so copied files, images, URLs, and local media paths can be pasted into a note even while the title/body editor has focus.
+- Note delete confirmation now provides Delete, Delete forever, and Cancel. Delete keeps the deleted-note history; Delete forever removes the note without adding it to history.
+- WinForms note/media context menus now include title rows. Submenus such as note color, font, font family, font size, font color, browser-open, and media-size also include title rows.
+- URL media context menu was reordered to the requested browser workflow and loop display was removed from URL menus.
+- Audio media context menu was reorganized with Play, Play note media, Preview/Open, full-display toggle, size settings, copy/path actions, source folders, and delete.
+
+
+
+## v0.3.02 NoteBlockType buildfix
+
+- Fixed a build error in `StickyNoteWindow.cs` where `NoteBlockType.Pdf` and `NoteBlockType.Markdown` were referenced even though PDF and Markdown attachments are represented as `NoteBlockType.File`.
+- Media context menu titles now detect PDF / Markdown from the file extension when the block type is `File`.
+- Version metadata was updated to display `MvSticky Ver 0.3.02`.
+
+
+## v0.3.03 Note palette D&D stability
+
+- Made note-map drag and drop lighter and safer.
+- During drag, the map marker is moved by `RenderTransform` instead of repeatedly updating `Canvas.Left/Top`.
+- The real note window move and save now run after mouse capture is released via Dispatcher.
+- `RenderMap()` is skipped while dragging to avoid rebuilding map children mid-drag.
+- Mini preview is shown on click only, not at drag start, to avoid heavy preview updates while moving notes.
+- Version metadata was updated to display `MvSticky Ver 0.3.03`.
+
+
+## v0.3.05 WebView2 browser refresh / zoom / auto-refresh guard
+
+- F5, the refresh buttons, and URL menu refresh now reload the inline WebView2 content instead of only refreshing the sticky-note card.
+- Added a compact browser refresh button `↻` next to the URL-bar Home button.
+- Added WebView2 size resync on Loaded/SizeChanged to reduce blank white browser surfaces that recover only after resizing the note.
+- Browser zoom is kept in the note's `MediaZoom` value and shown in the URL bar, such as `100%`.
+- Auto-refresh now skips when page video/audio elements are currently playing, such as YouTube playback.
+- Version metadata was updated to display `MvSticky Ver 0.3.05`.
+
+
+## v0.3.05 WebView2 refresh status / media playback guard improvement
+
+- Browser refresh status now shows the last refresh time and the next scheduled refresh time.
+- If no refresh schedule is set, the next-refresh field shows the same time as the last refresh.
+- The URL bar `Refresh` / `↻` buttons are bold yellow for loop refresh and bold green for scheduled refresh.
+- The WebView2 media playback detector was improved for `video` / `audio` pages such as YouTube.
+- Inline WebView2 layout stabilization now runs after Loaded/SizeChanged to reduce blank white areas.
+- Version metadata was updated to display `MvSticky Ver 0.3.05`.
+
+## v0.3.07 Tesseract OCR integration
+
+- Added OCR actions to the image media context menu.
+  - `OCR and copy to clipboard`
+  - `Show OCR result`
+  - `OCR settings / Install check`
+- OCR is performed by calling an external `tesseract.exe`.
+- The default language setting is `jpn+eng`.
+- The OCR settings window can detect `tesseract.exe`, set its path, list available languages, and show install help.
+- OCR text can be copied to the clipboard.
+- Version metadata was updated to display `MvSticky Ver 0.3.07`.
+
+
+
+## v0.3.07
+- URL、音楽、動画、画像、MD/PDF、付箋の右クリックメニューを用途別に整理しました。
+- Markdownの「ページ毎に画像表示」を追加しました。PDFはWebView2 PDFビューアーで展開表示します。
+- 画像OCR機能は画像メニュー内のOCRサブメニューに保持しました。
+
+
+## v0.3.10
+- Bottom-left resize grip now uses a horizontally mirrored native dotted grip, matching the bottom-right corner.
+
+
+## v0.3.14
+- Fixed the bottom-left resize grip appearing as a white square with some Windows themes.
+- The mirrored white dot pattern is now drawn explicitly.
+
+## v0.3.14
+- Page images produced by “Show images by page” for Markdown/PDF documents are added to the current note.
+- The generated pages can then be selected from the thumbnail list on the right.
+- Markdown pages are rendered internally; PDF pages are rendered when pdftoppm.exe (Poppler) is available.
+
+### v0.3.14
+- Fixed document page images appearing vertically displaced.
+- Page display size is now calculated from the generated image aspect ratio instead of inheriting the source document card height.
+- Document pages are aligned to the top with zoom and pan reset.
