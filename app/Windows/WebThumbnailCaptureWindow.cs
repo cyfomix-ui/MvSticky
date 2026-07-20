@@ -51,23 +51,7 @@ public sealed class WebThumbnailCaptureWindow : Window
         await _webView.EnsureCoreWebView2Async();
         try
         {
-            _webView.CoreWebView2.Profile.PreferredColorScheme =
-                Microsoft.Web.WebView2.Core.CoreWebView2PreferredColorScheme.Light;
-        }
-        catch
-        {
-        }
-        try
-        {
-            await _webView.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("""
-                try {
-                    document.documentElement.style.colorScheme = 'light';
-                    const meta = document.createElement('meta');
-                    meta.name = 'color-scheme';
-                    meta.content = 'light';
-                    document.head && document.head.appendChild(meta);
-                } catch(e) {}
-                """);
+            BrowserColorSchemeStore.Apply(_webView, url);
         }
         catch
         {

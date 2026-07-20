@@ -6,6 +6,8 @@ obj/
 Assets/*.png~
 *.zip
 _OldSource/
+_Docs/
 MvSticky_worklog_*.md
 docs/_Worker/
 docs/_WorkHistory/
+.github/

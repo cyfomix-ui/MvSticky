@@ -12,6 +12,7 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using Microsoft.Web.WebView2.Wpf;
 using MvSticky.Models;
 using MvSticky.Services;
@@ -92,6 +93,9 @@ public sealed class BrowserExtensionManagerWindow : Window
         AddButton(footer, "解凍済み拡張をInstall", async () => await InstallUnpackedAsync());
         AddButton(footer, "Install場所", () => ShowSelectedInstallLocations());
         AddButton(footer, "拡張機能を再適用", async () => await ReapplySavedExtensionsAsync());
+        AddButton(footer, "設定", () => OpenSelectedExtensionPage(preferOptions: true));
+        AddButton(footer, "ポップアップ", () => OpenSelectedExtensionPage(preferOptions: false));
+        AddButton(footer, "すべて停止/再開", async () => await ToggleAllExtensionsAsync());
         AddButton(footer, "Uninstall", async () => await RemoveSelectedCoreAsync(fullDelete: false));
         AddButton(footer, "完全削除", async () => await RemoveSelectedCoreAsync(fullDelete: true));
         AddButton(footer, "有効/無効", async () => await ToggleSelectedAsync());
@@ -135,6 +139,142 @@ public sealed class BrowserExtensionManagerWindow : Window
         AddButton(parent, text, () => { _ = action(); });
     }
 
+
+    private ListBoxItem CreateExtensionListItem(ExtensionListItem item)
+    {
+        var card = new Grid { Margin = new Thickness(4), Background = PanelBackground };
+        card.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(46) });
+        card.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+
+        UIElement iconElement;
+        var iconPath = item.TryGetIconPath();
+        if (!string.IsNullOrWhiteSpace(iconPath) && File.Exists(iconPath))
+        {
+            try
+            {
+                var bitmap = new BitmapImage();
+                bitmap.BeginInit();
+                bitmap.CacheOption = BitmapCacheOption.OnLoad;
+                bitmap.UriSource = new Uri(iconPath, UriKind.Absolute);
+                bitmap.EndInit();
+                bitmap.Freeze();
+                iconElement = new Image { Source = bitmap, Width = 32, Height = 32, Margin = new Thickness(6) };
+            }
+            catch
+            {
+                iconElement = CreateFallbackExtensionIcon();
+            }
+        }
+        else
+        {
+            iconElement = CreateFallbackExtensionIcon();
+        }
+        Grid.SetColumn(iconElement, 0);
+        card.Children.Add(iconElement);
+
+        var text = new TextBlock
+        {
+            Text = item.Display,
+            Foreground = MainForeground,
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(4, 7, 8, 7)
+        };
+        Grid.SetColumn(text, 1);
+        card.Children.Add(text);
+
+        return new ListBoxItem
+        {
+            Tag = item,
+            Content = card,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Background = Brushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(0)
+        };
+    }
+
+    private static UIElement CreateFallbackExtensionIcon()
+    {
+        return new Border
+        {
+            Width = 32,
+            Height = 32,
+            Margin = new Thickness(6),
+            CornerRadius = new CornerRadius(7),
+            Background = new SolidColorBrush(Color.FromRgb(74, 80, 104)),
+            Child = new TextBlock
+            {
+                Text = "🧩",
+                FontSize = 17,
+                HorizontalAlignment = HorizontalAlignment.Center,
+                VerticalAlignment = VerticalAlignment.Center
+            }
+        };
+    }
+
+    private static ExtensionListItem? GetExtensionItem(object? value)
+        => value as ExtensionListItem ?? (value as ListBoxItem)?.Tag as ExtensionListItem;
+
+    private ExtensionListItem? GetSelectedExtensionItem()
+        => GetExtensionItem(_list.SelectedItem);
+
+    private void OpenSelectedExtensionPage(bool preferOptions)
+    {
+        var item = GetSelectedExtensionItem();
+        if (item is null) return;
+        var relative = preferOptions ? item.TryGetOptionsPage() : item.TryGetPopupPage();
+        if (string.IsNullOrWhiteSpace(relative))
+        {
+            MessageBox.Show(
+                preferOptions
+                    ? UiText.T("この拡張機能のmanifest.jsonには設定ページが定義されていません。", "This extension doesn't define an options page in manifest.json.")
+                    : UiText.T("この拡張機能のmanifest.jsonにはポップアップページが定義されていません。", "This extension doesn't define a popup page in manifest.json."),
+                "MvSticky", MessageBoxButton.OK, MessageBoxImage.Information);
+            return;
+        }
+        if (string.IsNullOrWhiteSpace(item.ExtensionId)) return;
+        var url = $"chrome-extension://{item.ExtensionId}/{relative.TrimStart('/')}";
+        var pageWindow = new BrowserExtensionPageWindow(
+            preferOptions ? item.Name + " - " + UiText.T("設定", "Settings") : item.Name + " - " + UiText.T("ポップアップ", "Popup"),
+            url)
+        {
+            Owner = this
+        };
+        pageWindow.Show();
+        _status.Text = UiText.T("拡張機能ページを別ウィンドウで開きました。", "Opened the extension page in a separate window.");
+    }
+
+    private async Task ToggleAllExtensionsAsync()
+    {
+        var items = _list.Items.Cast<object>().Select(GetExtensionItem).Where(x => x?.ExtensionObject is not null).Cast<ExtensionListItem>().ToList();
+        if (items.Count == 0) return;
+        var anyEnabled = items.Any(x => x.IsEnabled == true);
+        var target = !anyEnabled;
+        var changed = 0;
+        foreach (var item in items)
+        {
+            if (await TrySetExtensionEnabledAsync(item, target)) changed++;
+        }
+        var browser = await GetReadyBrowserAsync();
+        try { browser?.CoreWebView2?.Reload(); } catch { }
+        await RefreshAsync();
+        _status.Text = UiText.T($"拡張機能 {changed}件を{(target ? "再開" : "停止")}しました。", $"{(target ? "Enabled" : "Disabled")} {changed} extension(s).");
+    }
+
+    private static async Task<bool> TrySetExtensionEnabledAsync(ExtensionListItem item, bool enabled)
+    {
+        if (item.ExtensionObject is null) return false;
+        try
+        {
+            var method = item.ExtensionObject.GetType().GetMethod("EnableAsync", new[] { typeof(bool) });
+            if (method is null) return false;
+            var result = method.Invoke(item.ExtensionObject, new object[] { enabled });
+            if (result is Task task) await task;
+            return true;
+        }
+        catch { return false; }
+    }
+
     private async Task<WebView2?> GetReadyBrowserAsync()
     {
         var browser = _getBrowser();
@@ -167,12 +307,14 @@ public sealed class BrowserExtensionManagerWindow : Window
             var installed = await TryGetInstalledExtensionsAsync(browser, saved);
             foreach (var item in installed)
             {
-                _list.Items.Add(item);
+                _list.Items.Add(CreateExtensionListItem(item));
             }
         }
 
-        var installedIds = _list.Items.OfType<ExtensionListItem>()
-            .Select(x => x.ExtensionId)
+        var installedIds = _list.Items.Cast<object>()
+            .Select(GetExtensionItem)
+            .Where(x => x is not null)
+            .Select(x => x!.ExtensionId)
             .Where(x => !string.IsNullOrWhiteSpace(x))
             .ToHashSet(StringComparer.OrdinalIgnoreCase);
 
@@ -186,7 +328,7 @@ public sealed class BrowserExtensionManagerWindow : Window
                 continue;
             }
 
-            _list.Items.Add(ExtensionListItem.FromRecord(record));
+            _list.Items.Add(CreateExtensionListItem(ExtensionListItem.FromRecord(record)));
         }
 
         _status.Text = BuildStatusText(browser, saved.Count);
@@ -396,7 +538,8 @@ public sealed class BrowserExtensionManagerWindow : Window
 
     private async Task RemoveSelectedCoreAsync(bool fullDelete)
     {
-        if (_list.SelectedItem is not ExtensionListItem item) return;
+        var item = GetSelectedExtensionItem();
+        if (item is null) return;
 
         if (item.IsKnownBuiltIn && fullDelete)
         {
@@ -493,7 +636,8 @@ public sealed class BrowserExtensionManagerWindow : Window
 
     private void ShowSelectedInstallLocations()
     {
-        if (_list.SelectedItem is not ExtensionListItem item) return;
+        var item = GetSelectedExtensionItem();
+        if (item is null) return;
         var text = BuildLocationDetails(item);
         try
         {
@@ -546,25 +690,17 @@ public sealed class BrowserExtensionManagerWindow : Window
 
     private async Task ToggleSelectedAsync()
     {
-        if (_list.SelectedItem is not ExtensionListItem item || item.ExtensionObject is null) return;
-        try
+        var item = GetSelectedExtensionItem();
+        if (item?.ExtensionObject is null) return;
+        var target = !(item.IsEnabled ?? false);
+        if (!await TrySetExtensionEnabledAsync(item, target))
         {
-            var prop = item.ExtensionObject.GetType().GetProperty("IsEnabled", BindingFlags.Instance | BindingFlags.Public);
-            if (prop is not null && prop.CanRead && prop.CanWrite)
-            {
-                var current = prop.GetValue(item.ExtensionObject) is bool b && b;
-                prop.SetValue(item.ExtensionObject, !current);
-                await RefreshAsync();
-                return;
-            }
-        }
-        catch (Exception ex)
-        {
-            MessageBox.Show(UiText.T("有効/無効の切替に失敗しました。\n", "Failed to switch enabled/disabled state.\n") + Unwrap(ex).Message, "MvSticky", MessageBoxButton.OK, MessageBoxImage.Error);
+            MessageBox.Show(UiText.T("現在のWebView2 SDK/Runtimeでは有効/無効切替APIを利用できませんでした。", "The current WebView2 SDK/Runtime doesn't expose a usable enable/disable API."), "MvSticky");
             return;
         }
-
-        MessageBox.Show(UiText.T("現在のWebView2 SDK/Runtimeでは有効/無効切替APIを確認できませんでした。\n一覧で『有効』と表示されている場合は、拡張機能自体はInstall済みです。効きが戻らない場合は『拡張機能を再適用』を押してください。", "The current WebView2 SDK/Runtime does not expose a usable enable/disable API.\nIf the list shows Enabled, the extension is installed. If it stops working, press Reapply extensions."), "MvSticky");
+        var browser = await GetReadyBrowserAsync();
+        try { browser?.CoreWebView2?.Reload(); } catch { }
+        await RefreshAsync();
     }
 
     private async Task<List<ExtensionListItem>> TryGetInstalledExtensionsAsync(WebView2 browser, IReadOnlyList<BrowserExtensionRecord> savedRecords)
@@ -741,6 +877,7 @@ public sealed class BrowserExtensionManagerWindow : Window
         public string Name { get; init; } = string.Empty;
         public string ExtensionId { get; init; } = string.Empty;
         public string StateText { get; init; } = string.Empty;
+        public bool? IsEnabled { get; init; }
         public List<string> SavedSourceFolders { get; init; } = new();
         public List<string> WebViewFolders { get; init; } = new();
         public string PrimarySavedSourceFolder => SavedSourceFolders.FirstOrDefault() ?? string.Empty;
@@ -748,6 +885,77 @@ public sealed class BrowserExtensionManagerWindow : Window
             || Name.Contains("Microsoft Edge PDF", StringComparison.OrdinalIgnoreCase);
 
         public override string ToString() => Display;
+
+        public string TryGetIconPath()
+        {
+            foreach (var folder in SavedSourceFolders.Concat(WebViewFolders))
+            {
+                var value = ReadManifestValue(folder, "icon");
+                if (!string.IsNullOrWhiteSpace(value))
+                {
+                    var path = Path.GetFullPath(Path.Combine(folder, value.Replace('/', Path.DirectorySeparatorChar)));
+                    if (File.Exists(path)) return path;
+                }
+            }
+            return string.Empty;
+        }
+
+        public string TryGetOptionsPage()
+        {
+            foreach (var folder in SavedSourceFolders.Concat(WebViewFolders))
+            {
+                var value = ReadManifestValue(folder, "options");
+                if (!string.IsNullOrWhiteSpace(value)) return value;
+            }
+            return string.Empty;
+        }
+
+        public string TryGetPopupPage()
+        {
+            foreach (var folder in SavedSourceFolders.Concat(WebViewFolders))
+            {
+                var value = ReadManifestValue(folder, "popup");
+                if (!string.IsNullOrWhiteSpace(value)) return value;
+            }
+            return string.Empty;
+        }
+
+        private static string ReadManifestValue(string folder, string kind)
+        {
+            try
+            {
+                var path = Path.Combine(folder, "manifest.json");
+                if (!File.Exists(path)) return string.Empty;
+                using var doc = JsonDocument.Parse(File.ReadAllText(path));
+                var root = doc.RootElement;
+                if (kind == "options")
+                {
+                    if (root.TryGetProperty("options_page", out var page) && page.ValueKind == JsonValueKind.String) return page.GetString() ?? string.Empty;
+                    if (root.TryGetProperty("options_ui", out var ui) && ui.ValueKind == JsonValueKind.Object && ui.TryGetProperty("page", out var uiPage)) return uiPage.GetString() ?? string.Empty;
+                }
+                if (kind == "popup")
+                {
+                    foreach (var key in new[] { "action", "browser_action", "page_action" })
+                        if (root.TryGetProperty(key, out var action) && action.ValueKind == JsonValueKind.Object && action.TryGetProperty("default_popup", out var popup) && popup.ValueKind == JsonValueKind.String) return popup.GetString() ?? string.Empty;
+                }
+                if (kind == "icon")
+                {
+                    foreach (var key in new[] { "action", "browser_action" })
+                        if (root.TryGetProperty(key, out var action) && action.ValueKind == JsonValueKind.Object && action.TryGetProperty("default_icon", out var di))
+                        {
+                            if (di.ValueKind == JsonValueKind.String) return di.GetString() ?? string.Empty;
+                            if (di.ValueKind == JsonValueKind.Object)
+                            {
+                                foreach (var size in new[] { "32", "48", "16", "128" }) if (di.TryGetProperty(size, out var icon)) return icon.GetString() ?? string.Empty;
+                            }
+                        }
+                    if (root.TryGetProperty("icons", out var icons) && icons.ValueKind == JsonValueKind.Object)
+                        foreach (var size in new[] { "32", "48", "16", "128" }) if (icons.TryGetProperty(size, out var icon)) return icon.GetString() ?? string.Empty;
+                }
+            }
+            catch { }
+            return string.Empty;
+        }
 
         public static ExtensionListItem FromRecord(BrowserExtensionRecord record)
         {
@@ -800,6 +1008,7 @@ public sealed class BrowserExtensionManagerWindow : Window
                 Name = name,
                 ExtensionId = id,
                 StateText = enabledText,
+                IsEnabled = enabled,
                 SavedSourceFolders = sources,
                 WebViewFolders = webFolders,
                 Display = BuildDisplay(enabledText, name, id, sources, webFolders)

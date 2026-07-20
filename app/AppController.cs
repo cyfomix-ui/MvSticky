@@ -55,6 +55,7 @@ public sealed class AppController : IDisposable
     private readonly NoteStore _store = new();
     private readonly DeletedNoteStore _deletedNoteStore = new();
     private readonly SettingsStore _settingsStore = new();
+    private readonly ExternalBackupService _externalBackupService = new();
     private readonly ObservableCollection<StickyNote> _notes = new();
     private readonly Dictionary<Guid, StickyNoteWindow> _windows = new();
     private readonly WinFormsNotifyIcon _trayIcon;
@@ -69,6 +70,12 @@ public sealed class AppController : IDisposable
     private WinFormsContextMenuStrip? _desktopQuickMenu;
     private NotePaletteWindow? _notePaletteWindow;
     private NoteMiniPreviewWindow? _noteMiniPreviewWindow;
+    private readonly System.Windows.Threading.DispatcherTimer _saveDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
+    private readonly System.Windows.Threading.DispatcherTimer _periodicSaveTimer = new() { Interval = TimeSpan.FromMinutes(2) };
+    private bool _saveDirty;
+    private bool _saveInProgress;
+    private bool _saveAgain;
+    private bool _saveErrorShown;
 
     private const int WhMouseLl = 14;
     private const int WmLButtonDown = 0x0201;
@@ -85,8 +92,45 @@ public sealed class AppController : IDisposable
     {
         _settings = _settingsStore.Load();
         _trayIcon = CreateTrayIcon();
+        _saveDebounceTimer.Tick += (_, _) => { _saveDebounceTimer.Stop(); SaveNow(); };
+        _periodicSaveTimer.Tick += (_, _) => { if (_saveDirty) SaveNow(); };
+        _periodicSaveTimer.Start();
         LoadNotes(createWelcomeNote: !suppressWelcomeNote);
+        PromptForBackupDirectoryIfNeeded();
         InstallDesktopTripleClickHook();
+    }
+
+    private void PromptForBackupDirectoryIfNeeded()
+    {
+        if (_settings.BackupEnabled || _settings.BackupPromptSuppressed) return;
+        var result = WpfMessageBox.Show(UiText.T(
+            "付箋データの破損やシステムドライブ障害に備え、別ドライブへのバックアップを推奨します。バックアップ先を設定しますか？",
+            "To protect against note-data corruption or system-drive failure, an external-drive backup is recommended. Configure it now?"),
+            "MvSticky", WpfMessageBoxButton.YesNoCancel, WpfMessageBoxImage.Information);
+        if (result == WpfMessageBoxResult.Yes)
+        {
+            using var dialog = new System.Windows.Forms.FolderBrowserDialog
+            {
+                Description = UiText.T("MvStickyバックアップ先を選択", "Select MvSticky backup directory"),
+                UseDescriptionForTitle = true,
+                ShowNewFolderButton = true
+            };
+            if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
+            {
+                _settings.BackupDirectory = dialog.SelectedPath;
+                _settings.BackupEnabled = true;
+                var sourceRoot = Path.GetPathRoot(_store.DataDirectory);
+                var backupRoot = Path.GetPathRoot(dialog.SelectedPath);
+                if (string.Equals(sourceRoot, backupRoot, StringComparison.OrdinalIgnoreCase))
+                    WpfMessageBox.Show(UiText.T("同じドライブが選択されています。物理ディスク障害への対策には別ドライブを推奨します。", "The same drive was selected. Choose another drive to protect against physical disk failure."), "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning);
+                _settingsStore.Save(_settings);
+            }
+        }
+        else if (result == WpfMessageBoxResult.Cancel)
+        {
+            _settings.BackupPromptSuppressed = true;
+            _settingsStore.Save(_settings);
+        }
     }
 
     public void CreateNoteNearCursor()
@@ -433,7 +477,9 @@ public sealed class AppController : IDisposable
         };
         _traySingleClickTimer.Tick += (_, _) =>
         {
-            _traySingleClickTimer?.Stop();
+            _saveDebounceTimer.Stop();
+        _periodicSaveTimer.Stop();
+        _traySingleClickTimer?.Stop();
             WpfApplication.Current.Dispatcher.BeginInvoke(ShowNotePalette);
         };
 
@@ -446,14 +492,18 @@ public sealed class AppController : IDisposable
 
             // NotifyIcon はダブルクリック時にも先に MouseClick を通知するため、
             // シングルクリック処理をダブルクリック判定時間だけ保留する。
-            _traySingleClickTimer?.Stop();
+            _saveDebounceTimer.Stop();
+        _periodicSaveTimer.Stop();
+        _traySingleClickTimer?.Stop();
             _traySingleClickTimer?.Start();
         };
         icon.DoubleClick += (_, _) =>
         {
             // ダブルクリック時は保留中の付箋マップ表示を必ず取り消し、
             // 新規付箋だけを作成する。
-            _traySingleClickTimer?.Stop();
+            _saveDebounceTimer.Stop();
+        _periodicSaveTimer.Stop();
+        _traySingleClickTimer?.Stop();
             WpfApplication.Current.Dispatcher.BeginInvoke(CreateNoteAboveTrayIcon);
         };
         return icon;
@@ -875,7 +925,38 @@ public sealed class AppController : IDisposable
 
     private void LoadNotes(bool createWelcomeNote)
     {
-        var loaded = _store.Load();
+        var loadResult = _store.Load();
+        var loaded = loadResult.Notes;
+        if (!loadResult.IsSuccess)
+        {
+            var newest = loadResult.RecoveryCandidates.FirstOrDefault();
+            var detail = newest is null
+                ? UiText.T("利用可能な正常バックアップは見つかりませんでした。", "No valid backup was found.")
+                : UiText.T($"最新バックアップ: {newest.LastWriteTime:g} / {newest.NoteCount}件", $"Latest backup: {newest.LastWriteTime:g} / {newest.NoteCount} notes");
+            var result = WpfMessageBox.Show(
+                UiText.T($"付箋データを読み込めませんでした。自動保存は停止しています。\n\n破損ファイル: {loadResult.SourcePath}\n{detail}\n\nはい: 最新バックアップから復元\nいいえ: 新規データとして開始\nキャンセル: 終了",
+                    $"Could not load note data. Automatic saving is stopped.\n\nDamaged file: {loadResult.SourcePath}\n{detail}\n\nYes: restore latest backup\nNo: start with new data\nCancel: exit"),
+                "MvSticky", WpfMessageBoxButton.YesNoCancel, WpfMessageBoxImage.Error);
+            if (result == WpfMessageBoxResult.Yes && newest is not null)
+            {
+                if (!_store.TryRestore(newest.Path, out loaded, out var restoreError))
+                {
+                    WpfMessageBox.Show(restoreError, "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+                    WpfApplication.Current.Shutdown();
+                    return;
+                }
+            }
+            else if (result == WpfMessageBoxResult.No)
+            {
+                _store.AllowNewStore();
+                loaded = new List<StickyNote>();
+            }
+            else
+            {
+                WpfApplication.Current.Shutdown();
+                return;
+            }
+        }
         if (loaded.Count == 0 && createWelcomeNote)
         {
             var first = new StickyNote
@@ -888,7 +969,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
-                Text = UiText.T("MvSticky v0.3.08\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.08\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
+                Text = UiText.T("MvSticky v0.3.22\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.22\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
             loaded.Add(first);
@@ -912,7 +993,7 @@ public sealed class AppController : IDisposable
         }
 
         var window = new StickyNoteWindow(note);
-        window.NoteChanged += (_, _) => Save();
+        window.NoteChanged += (_, _) => RequestSave();
         window.NoteDeleteRequested += (_, _) => DeleteNote(note.Id);
         window.BrowserImageCopyRequested += (_, e) => CreateNoteFromBrowserCapture(e);
         window.Closed += (_, _) =>
@@ -1351,13 +1432,59 @@ public sealed class AppController : IDisposable
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
     private static extern IntPtr GetModuleHandle(string? lpModuleName);
 
+    private void RequestSave()
+    {
+        _saveDirty = true;
+        _saveDebounceTimer.Stop();
+        _saveDebounceTimer.Start();
+    }
+
     private void Save()
     {
-        foreach (var win in _windows.Values)
+        _saveDirty = true;
+        SaveNow();
+    }
+
+    private void SaveNow()
+    {
+        if (_store.IsSavingBlocked) return;
+        if (_saveInProgress) { _saveAgain = true; return; }
+        _saveInProgress = true;
+        try
         {
-            win.FlushToModel();
+            do
+            {
+                _saveAgain = false;
+                foreach (var win in _windows.Values) win.FlushToModel();
+                _store.Save(_notes);
+                try
+                {
+                    _externalBackupService.Backup(_settings, _store.DataDirectory, _notes.ToList(), createHistory: true);
+                    if (_settings.BackupEnabled)
+                    {
+                        _settings.LastSuccessfulBackupAt = DateTime.Now;
+                        _settings.LastBackupError = string.Empty;
+                    }
+                }
+                catch (Exception backupEx)
+                {
+                    _settings.LastBackupError = backupEx.Message;
+                }
+                _saveDirty = false;
+                _saveErrorShown = false;
+            } while (_saveAgain);
         }
-        _store.Save(_notes);
+        catch (Exception ex)
+        {
+            _saveDirty = true;
+            if (!_saveErrorShown)
+            {
+                _saveErrorShown = true;
+                WpfMessageBox.Show(UiText.T("付箋データの保存に失敗しました。\n", "Failed to save note data.\n") + ex.Message,
+                    "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+            }
+        }
+        finally { _saveInProgress = false; }
     }
 
     private void Exit()
@@ -1371,6 +1498,8 @@ public sealed class AppController : IDisposable
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
         UninstallDesktopTripleClickHook();
+        _saveDebounceTimer.Stop();
+        _periodicSaveTimer.Stop();
         _traySingleClickTimer?.Stop();
         _traySingleClickTimer?.Dispose();
         _traySingleClickTimer = null;
@@ -1388,6 +1517,8 @@ public sealed class AppController : IDisposable
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
         UninstallDesktopTripleClickHook();
+        _saveDebounceTimer.Stop();
+        _periodicSaveTimer.Stop();
         _traySingleClickTimer?.Stop();
         _traySingleClickTimer?.Dispose();
         _traySingleClickTimer = null;

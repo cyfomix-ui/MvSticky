@@ -7,6 +7,16 @@ param(
 $ErrorActionPreference = 'Stop'
 $project = Join-Path $PSScriptRoot 'MvSticky.csproj'
 
+# Remove stale SDK-generated files before every build.
+# This also repairs folders where a new source ZIP was extracted over an older tree.
+foreach ($dirName in @('obj', 'bin')) {
+    $dir = Join-Path $PSScriptRoot $dirName
+    if (Test-Path -LiteralPath $dir) {
+        Write-Host "Removing stale $dirName directory: $dir" -ForegroundColor DarkGray
+        Remove-Item -LiteralPath $dir -Recurse -Force
+    }
+}
+
 if ($Publish) {
     dotnet publish $project `
         -c $Configuration `

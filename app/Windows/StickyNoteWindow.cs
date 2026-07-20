@@ -6,6 +6,8 @@ using System.Globalization;
 using System.IO;
 using System.Media;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -155,6 +157,7 @@ public sealed class StickyNoteWindow : WpfWindow
     private readonly Dictionary<Guid, WebView2> _inlineBrowsers = new();
     private readonly Dictionary<Guid, TextBlock> _browserRefreshStatusLabels = new();
     private readonly Dictionary<Guid, TextBlock> _browserZoomLabels = new();
+    private readonly Dictionary<Guid, TextBlock> _browserColorSchemeLabels = new();
     private readonly Dictionary<Guid, string> _inlineBrowserNavigatedUrls = new();
     private readonly HashSet<Guid> _inlineBrowserNavigationStarting = new();
     private readonly HashSet<Guid> _refreshingUrlBlocks = new();
@@ -1029,6 +1032,7 @@ public sealed class StickyNoteWindow : WpfWindow
         _inlineBrowserNavigationStarting.Remove(blockId);
         _browserRefreshStatusLabels.Remove(blockId);
         _browserZoomLabels.Remove(blockId);
+        _browserColorSchemeLabels.Remove(blockId);
     }
 
     private static void DetachElementFromParent(UIElement element)
@@ -1097,7 +1101,7 @@ public sealed class StickyNoteWindow : WpfWindow
             }
 
             var browserExtensionInstalledNow = await BrowserExtensionRuntimeService.EnsureSavedExtensionsInstalledAsync(core.Profile);
-            TryForceWebViewLightMode(browser);
+            ApplyBrowserColorScheme(browser, block, url);
             try
             {
                 browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
@@ -1139,32 +1143,38 @@ public sealed class StickyNoteWindow : WpfWindow
         }
     }
 
-    private static void TryForceWebViewLightMode(WebView2 browser)
+    private void ApplyBrowserColorScheme(WebView2 browser, NoteBlock block, string? url = null)
     {
         try
         {
-            browser.CoreWebView2.Profile.PreferredColorScheme =
-                Microsoft.Web.WebView2.Core.CoreWebView2PreferredColorScheme.Light;
+            var targetUrl = string.IsNullOrWhiteSpace(url) ? GetCurrentBrowserUrl(block) : url;
+            BrowserColorSchemeStore.Apply(browser, targetUrl);
+            UpdateBrowserColorSchemeLabel(block, targetUrl);
         }
         catch
         {
         }
+    }
 
-        try
+    private void UpdateBrowserColorSchemeLabel(NoteBlock block, string? url = null)
+    {
+        if (!_browserColorSchemeLabels.TryGetValue(block.Id, out var label)) return;
+        var currentUrl = string.IsNullOrWhiteSpace(url) ? GetCurrentBrowserUrl(block) : url;
+        label.Text = BrowserColorSchemeStore.GetDisplayText(currentUrl, block.MediaFillNote);
+        var host = BrowserColorSchemeStore.NormalizeHost(currentUrl);
+        var siteMode = BrowserColorSchemeStore.GetSiteMode(currentUrl);
+        label.ToolTip = siteMode.HasValue
+            ? UiText.T($"WebView2配色: {siteMode.Value}（サイト別: {host}）", $"WebView2 color scheme: {siteMode.Value} (site override: {host})")
+            : UiText.T($"WebView2配色: {BrowserColorSchemeStore.GetEffectiveMode(currentUrl)}（既定設定）", $"WebView2 color scheme: {BrowserColorSchemeStore.GetEffectiveMode(currentUrl)} (default)");
+    }
+
+    private async Task ApplyBrowserColorSchemeAndReloadAsync(NoteBlock block)
+    {
+        if (_inlineBrowsers.TryGetValue(block.Id, out var browser) && browser.CoreWebView2 is not null)
         {
-            _ = browser.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync("""
-                try {
-                    document.documentElement.style.colorScheme = 'light';
-                    const meta = document.createElement('meta');
-                    meta.name = 'color-scheme';
-                    meta.content = 'light';
-                    document.head && document.head.appendChild(meta);
-                } catch(e) {}
-                """);
+            ApplyBrowserColorScheme(browser, block);
         }
-        catch
-        {
-        }
+        await ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true);
     }
 
     private void RefreshInlineBrowserOrSelectedUrl()
@@ -1204,7 +1214,7 @@ public sealed class StickyNoteWindow : WpfWindow
                 await browser.EnsureCoreWebView2Async(await WebView2EnvironmentService.GetEnvironmentAsync());
                 if (browser.CoreWebView2 is not null)
                 {
-                    TryForceWebViewLightMode(browser);
+                    ApplyBrowserColorScheme(browser, block);
                     try
                     {
                         browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
@@ -2855,14 +2865,67 @@ public sealed class StickyNoteWindow : WpfWindow
 
     private void DeleteMediaBlock(NoteBlock block)
     {
-        StopInlineBrowserForBlock(block.Id);
-        if (_inlinePreviewBlockId == block.Id)
-        {
-            _inlinePreviewBlockId = null;
-        }
-        _note.Blocks.Remove(block);
+        var targetId = block.Id;
+        if (!ShowDeleteMediaConfirmation(block)) return;
+        var target = _note.Blocks.FirstOrDefault(x => x.Id == targetId);
+        if (target is null) return;
+        StopInlineBrowserForBlock(targetId);
+        if (_inlinePreviewBlockId == targetId) _inlinePreviewBlockId = null;
+        if (!_note.Blocks.Remove(target)) return;
+        ClampMediaCarouselIndex();
         RenderCards();
         MarkChanged();
+    }
+
+    private bool ShowDeleteMediaConfirmation(NoteBlock block)
+    {
+        var dialog = new Window
+        {
+            Title = UiText.T("メディア削除の確認", "Confirm media removal"), Width = 480, Height = 390,
+            Owner = this, WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            ResizeMode = ResizeMode.NoResize, ShowInTaskbar = false,
+            Background = new SolidColorBrush(Color.FromRgb(30, 30, 34))
+        };
+        var root = new Grid { Margin = new Thickness(18) };
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(220) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        UIElement preview;
+        var path = GetPreferredExistingSource(block);
+        try
+        {
+            if (block.Type == NoteBlockType.Image && File.Exists(path))
+            {
+                preview = new Image { Source = new BitmapImage(new Uri(path)), Stretch = Stretch.Uniform };
+            }
+            else if (block.Type == NoteBlockType.Url && File.Exists(block.BrowserThumbnailPath))
+            {
+                preview = new Image { Source = new BitmapImage(new Uri(block.BrowserThumbnailPath)), Stretch = Stretch.Uniform };
+            }
+            else
+            {
+                preview = new TextBlock { Text = GetIcon(block.Type), FontSize = 72, Foreground = Brushes.WhiteSmoke, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+            }
+        }
+        catch
+        {
+            preview = new TextBlock { Text = GetIcon(block.Type), FontSize = 72, Foreground = Brushes.WhiteSmoke, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        }
+        Grid.SetRow(preview, 0); root.Children.Add(preview);
+        var name = new TextBlock { Text = string.IsNullOrWhiteSpace(block.Title) ? Path.GetFileName(path) : block.Title, Foreground = Brushes.White, FontSize = 15, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 4) };
+        Grid.SetRow(name, 1); root.Children.Add(name);
+        var message = new TextBlock { Text = UiText.T($"種類: {block.Type}\nこのメディアを付箋から削除しますか？\n実ファイルは削除されません。", $"Type: {block.Type}\nRemove this media from the note?\nThe actual file will not be deleted."), Foreground = Brushes.Gainsboro, TextWrapping = TextWrapping.Wrap };
+        Grid.SetRow(message, 2); root.Children.Add(message);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+        var cancel = new Button { Content = UiText.T("キャンセル", "Cancel"), Width = 100, Height = 32, IsDefault = true, IsCancel = true, Margin = new Thickness(0, 0, 8, 0) };
+        var remove = new Button { Content = UiText.T("削除", "Remove"), Width = 100, Height = 32, Background = new SolidColorBrush(Color.FromRgb(150, 45, 45)), Foreground = Brushes.White };
+        cancel.Click += (_, _) => { dialog.DialogResult = false; dialog.Close(); };
+        remove.Click += (_, _) => { remove.IsEnabled = false; dialog.DialogResult = true; dialog.Close(); };
+        buttons.Children.Add(cancel); buttons.Children.Add(remove); Grid.SetRow(buttons, 3); root.Children.Add(buttons);
+        dialog.Content = root;
+        dialog.Loaded += (_, _) => cancel.Focus();
+        return dialog.ShowDialog() == true;
     }
     private async Task OcrImageToClipboardAsync(NoteBlock block)
     {
@@ -4709,12 +4772,7 @@ public sealed class StickyNoteWindow : WpfWindow
             var files = (string[]?)e.Data.GetData(WpfDataFormats.FileDrop);
             if (files is not null)
             {
-                foreach (var path in files.Where(File.Exists))
-                {
-                    var storedPath = CopyMediaSafely(path);
-                    _note.Blocks.Add(CreateBlockFromFile(storedPath, path));
-                    added = true;
-                }
+                added = TryAddMediaFiles(files.Where(File.Exists));
             }
         }
         else if (e.Data.GetDataPresent(WpfDataFormats.Text))
@@ -4802,12 +4860,7 @@ public sealed class StickyNoteWindow : WpfWindow
             if (WpfClipboard.ContainsFileDropList())
             {
                 var files = WpfClipboard.GetFileDropList();
-                foreach (var path in files.Cast<string>().Where(File.Exists))
-                {
-                    var storedPath = CopyMediaSafely(path);
-                    _note.Blocks.Add(CreateBlockFromFile(storedPath, path));
-                    added = true;
-                }
+                added = TryAddMediaFiles(files.Cast<string>().Where(File.Exists));
             }
             else if (WpfClipboard.ContainsImage())
             {
@@ -4851,28 +4904,26 @@ public sealed class StickyNoteWindow : WpfWindow
 
         if (lines.Count > 0 && lines.All(MediaStorageService.LooksLikeLocalFilePath))
         {
-            foreach (var path in lines)
-            {
-                var storedPath = CopyMediaSafely(path);
-                _note.Blocks.Add(CreateBlockFromFile(storedPath, path));
-                added = true;
-            }
-
-            return added;
+            return TryAddMediaFiles(lines);
         }
 
         if (Uri.TryCreate(text, UriKind.Absolute, out var uri) &&
             (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeFile))
         {
-            _note.Blocks.Add(new NoteBlock
+            var urlBlock = new NoteBlock
             {
                 Type = NoteBlockType.Url,
                 Source = text,
                 OriginalSource = text,
                 Title = text
-            });
-
-            _ = RefreshUrlThumbnailAsync(_note.Blocks.Last(), force: false);
+            };
+            if (MediaDuplicateService.ContainsDuplicateMedia(_note, urlBlock))
+            {
+                ShowDuplicateMediaNotice(1);
+                return false;
+            }
+            _note.Blocks.Add(urlBlock);
+            _ = RefreshUrlThumbnailAsync(urlBlock, force: false);
             return true;
         }
 
@@ -4882,6 +4933,36 @@ public sealed class StickyNoteWindow : WpfWindow
         _viewer.Text = _note.Text;
         _suppressChange = false;
         return true;
+    }
+
+    private bool TryAddMediaFiles(IEnumerable<string> paths)
+    {
+        var unique = new List<string>();
+        var names = new HashSet<string>(_note.Blocks
+            .Where(x => x.Type != NoteBlockType.Url)
+            .Select(MediaDuplicateService.GetMediaComparisonName), StringComparer.OrdinalIgnoreCase);
+        var duplicateCount = 0;
+        foreach (var path in paths)
+        {
+            var name = Path.GetFileName(path.Trim().Trim('"'));
+            if (string.IsNullOrWhiteSpace(name) || !names.Add(name)) { duplicateCount++; continue; }
+            unique.Add(path);
+        }
+        foreach (var path in unique)
+        {
+            var storedPath = CopyMediaSafely(path);
+            _note.Blocks.Add(CreateBlockFromFile(storedPath, path));
+        }
+        if (duplicateCount > 0) ShowDuplicateMediaNotice(duplicateCount);
+        return unique.Count > 0;
+    }
+
+    private static void ShowDuplicateMediaNotice(int count)
+    {
+        MessageBox.Show(count == 1
+            ? UiText.T("同じ名前のメディアは、この付箋にすでに登録されています。", "Media with the same name is already attached to this note.")
+            : UiText.T($"重複していた{count}件を追加しませんでした。", $"{count} duplicate items were not added."),
+            "MvSticky", MessageBoxButton.OK, MessageBoxImage.Information);
     }
 
     private static string CopyMediaSafely(string path)
@@ -6630,7 +6711,7 @@ public sealed class StickyNoteWindow : WpfWindow
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(130, 255, 255, 255)),
             BorderThickness = new Thickness(1, 0, 1, 0),
             Cursor = Cursors.SizeWE,
-            ToolTip = "メディアの横幅を左右にドラッグして調整"
+            ToolTip = UiText.T("メディアの横幅を左右にドラッグして調整", "Drag left or right to resize the media width")
         };
 
         grip.Child = new TextBlock
@@ -7247,6 +7328,7 @@ public sealed class StickyNoteWindow : WpfWindow
                     _inlineBrowsers.Remove(pair.Key);
                     _browserRefreshStatusLabels.Remove(pair.Key);
                     _browserZoomLabels.Remove(pair.Key);
+                    _browserColorSchemeLabels.Remove(pair.Key);
                     continue;
                 }
 
@@ -8197,9 +8279,11 @@ public sealed class StickyNoteWindow : WpfWindow
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        bar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var home = CreateAddressBarButton("⌂", 30);
-        home.ToolTip = "設定URLに戻る";
+        home.ToolTip = UiText.T("設定URLに戻る", "Go to the saved URL");
         home.FontSize = compact ? 13 : 15;
         home.Click += (_, _) =>
         {
@@ -8209,7 +8293,7 @@ public sealed class StickyNoteWindow : WpfWindow
         bar.Children.Add(home);
 
         var browserRefresh = CreateAddressBarButton("↻", 30);
-        browserRefresh.ToolTip = "ブラウザ内を更新";
+        browserRefresh.ToolTip = UiText.T("ブラウザ内を更新", "Reload the browser content");
         browserRefresh.FontSize = compact ? 13 : 15;
         browserRefresh.Click += (_, _) => _ = ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true);
         ApplyBrowserRefreshButtonState(browserRefresh, block);
@@ -8264,41 +8348,78 @@ public sealed class StickyNoteWindow : WpfWindow
             FontSize = compact ? 11 : 12,
             VerticalAlignment = WpfVerticalAlignment.Center,
             Margin = new Thickness(2, 0, 6, 0),
-            ToolTip = "ブラウザ拡大率（Ctrl+ホイールで変更）"
+            ToolTip = UiText.T("ブラウザ拡大率（Ctrl+ホイールで変更）", "Browser zoom (change with Ctrl+mouse wheel)")
         };
         _browserZoomLabels[block.Id] = zoom;
         Grid.SetColumn(zoom, 4);
         bar.Children.Add(zoom);
 
+        var colorScheme = new TextBlock
+        {
+            Text = BrowserColorSchemeStore.GetDisplayText(GetCurrentBrowserUrl(block), compact),
+            Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 218, 120)),
+            FontSize = compact ? 10.5 : 11.5,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 6, 0),
+            ToolTip = UiText.T("WebView2配色（パズルボタン右クリックで設定）", "WebView2 color scheme (right-click the puzzle button to configure)")
+        };
+        _browserColorSchemeLabels[block.Id] = colorScheme;
+        Grid.SetColumn(colorScheme, 5);
+        bar.Children.Add(colorScheme);
+        UpdateBrowserColorSchemeLabel(block);
+
         var go = CreateAddressBarButton("移動", compact ? 42 : 48);
         go.Click += (_, _) => NavigateFromAddressBar(block, box.Text);
-        Grid.SetColumn(go, 5);
+        Grid.SetColumn(go, 6);
         bar.Children.Add(go);
 
         var refresh = CreateAddressBarButton("更新", compact ? 42 : 48);
-        refresh.ToolTip = "ブラウザ内を更新";
+        refresh.ToolTip = UiText.T("ブラウザ内を更新", "Reload the browser content");
         refresh.Click += (_, _) => _ = ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true);
         ApplyBrowserRefreshButtonState(refresh, block);
-        Grid.SetColumn(refresh, 6);
+        Grid.SetColumn(refresh, 7);
         bar.Children.Add(refresh);
 
         var favorite = CreateAddressBarButton("★", 30);
-        favorite.ToolTip = "お気に入り";
+        favorite.ToolTip = UiText.T("お気に入り", "Favorites");
         favorite.FontSize = compact ? 13 : 14;
         favorite.Foreground = new SolidColorBrush(WpfColor.FromRgb(255, 226, 86));
         favorite.Click += (_, _) => ShowBrowserFavoritesMenu(block);
-        Grid.SetColumn(favorite, 7);
+        Grid.SetColumn(favorite, 8);
         bar.Children.Add(favorite);
 
+        var extensions = CreateAddressBarButton("🧩", 32);
+        extensions.ToolTip = UiText.T("内部ブラウザ拡張機能", "Inline browser extensions");
+        extensions.FontSize = compact ? 12 : 14;
+        extensions.Click += (_, _) => OpenBrowserExtensionManager(block);
+        extensions.PreviewMouseRightButtonDown += async (_, e) =>
+        {
+            e.Handled = true;
+            await BrowserExtensionQuickMenuService.ShowAsync(
+                extensions,
+                () => _inlineBrowsers.TryGetValue(block.Id, out var browser) ? browser : null,
+                this,
+                () => OpenBrowserExtensionManager(block),
+                () => DiagnoseBrowserImagesAsync(block),
+                () => ReloadBrokenBrowserImagesAsync(block),
+                () => ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true),
+                () => GetCurrentBrowserUrl(block),
+                () => ApplyBrowserColorSchemeAndReloadAsync(block),
+                () => UpdateBrowserColorSchemeLabel(block));
+        };
+        Grid.SetColumn(extensions, 9);
+        bar.Children.Add(extensions);
+
         var menu = CreateAddressBarButton("☰", 30);
-        menu.ToolTip = "メニュー";
+        menu.ToolTip = UiText.T("メニュー", "Menu");
         menu.Click += (_, _) => ShowBlockContextMenuWinForms(block);
         menu.PreviewMouseLeftButtonDown += (_, e) =>
         {
             ShowBlockContextMenuWinForms(block);
             e.Handled = true;
         };
-        Grid.SetColumn(menu, 8);
+        Grid.SetColumn(menu, 10);
         bar.Children.Add(menu);
 
         return bar;
@@ -8436,6 +8557,67 @@ public sealed class StickyNoteWindow : WpfWindow
             Owner = this
         };
         window.Show();
+    }
+
+
+    private async Task<string> DiagnoseBrowserImagesAsync(NoteBlock block)
+    {
+        if (!_inlineBrowsers.TryGetValue(block.Id, out var browser) || browser.CoreWebView2 is null)
+        {
+            return "付箋内ブラウザがまだ作成されていません。";
+        }
+
+        const string script = @"(() => {
+            const images = Array.from(document.images || []);
+            const broken = images.filter(x => x.complete && x.naturalWidth === 0);
+            const pending = images.filter(x => !x.complete);
+            const hidden = images.filter(x => { const r=x.getBoundingClientRect(); const s=getComputedStyle(x); return r.width < 2 || r.height < 2 || s.display === 'none' || s.visibility === 'hidden'; });
+            const hosts = {};
+            for (const img of broken) { try { const u=new URL(img.currentSrc || img.src, location.href); hosts[u.host]=(hosts[u.host]||0)+1; } catch {} }
+            return { total: images.length, loaded: images.filter(x=>x.naturalWidth>0).length, broken: broken.length, pending: pending.length, hidden: hidden.length, hosts };
+        })();";
+        try
+        {
+            var json = await browser.CoreWebView2.ExecuteScriptAsync(script);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var total = root.TryGetProperty("total", out var t) ? t.GetInt32() : 0;
+            var loaded = root.TryGetProperty("loaded", out var l) ? l.GetInt32() : 0;
+            var broken = root.TryGetProperty("broken", out var b) ? b.GetInt32() : 0;
+            var pending = root.TryGetProperty("pending", out var p) ? p.GetInt32() : 0;
+            var hidden = root.TryGetProperty("hidden", out var h) ? h.GetInt32() : 0;
+            var sb = new StringBuilder();
+            sb.AppendLine($"画像: 合計 {total} / 読込済み {loaded} / 失敗 {broken} / 読込中 {pending} / 非表示候補 {hidden}");
+            if (root.TryGetProperty("hosts", out var hosts) && hosts.ValueKind == JsonValueKind.Object)
+            {
+                foreach (var host in hosts.EnumerateObject()) sb.AppendLine($"- {host.Name}: {host.Value.GetInt32()}件失敗");
+            }
+            if (broken == 0 && loaded < total) sb.AppendLine("失敗画像が0件の場合、拡張機能CSSによる非表示や遅延読込の可能性があります。");
+            return sb.ToString().TrimEnd();
+        }
+        catch (Exception ex)
+        {
+            return "画像診断に失敗しました: " + ex.Message;
+        }
+    }
+
+    private async Task ReloadBrokenBrowserImagesAsync(NoteBlock block)
+    {
+        if (!_inlineBrowsers.TryGetValue(block.Id, out var browser) || browser.CoreWebView2 is null) return;
+        const string script = @"(() => {
+            let count = 0;
+            for (const img of Array.from(document.images || [])) {
+                if ((!img.complete || img.naturalWidth === 0) && (img.currentSrc || img.src)) {
+                    const src = img.currentSrc || img.src;
+                    img.removeAttribute('src');
+                    requestAnimationFrame(() => { img.src = src; });
+                    count++;
+                }
+            }
+            window.dispatchEvent(new Event('scroll'));
+            return count;
+        })();";
+        try { await browser.CoreWebView2.ExecuteScriptAsync(script); } catch { }
     }
 
     private string GetBrowserRefreshStatusText(NoteBlock block)

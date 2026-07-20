@@ -46,8 +46,15 @@ public sealed class SettingsStore
         Directory.CreateDirectory(_dataDir);
         var json = JsonSerializer.Serialize(settings, _jsonOptions);
         var tmp = _settingsPath + ".tmp";
-        File.WriteAllText(tmp, json);
-        File.Copy(tmp, _settingsPath, overwrite: true);
-        File.Delete(tmp);
+        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough))
+        using (var writer = new StreamWriter(stream, new System.Text.UTF8Encoding(false)))
+        {
+            writer.Write(json);
+            writer.Flush();
+            stream.Flush(true);
+        }
+        using (JsonDocument.Parse(File.ReadAllBytes(tmp))) { }
+        if (File.Exists(_settingsPath)) File.Replace(tmp, _settingsPath, _settingsPath + ".bak", true);
+        else File.Move(tmp, _settingsPath);
     }
 }

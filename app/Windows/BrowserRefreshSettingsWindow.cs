@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -95,7 +95,7 @@ public sealed class BrowserRefreshSettingsWindow : Window
 
         var hint = new TextBlock
         {
-            Text = "ニュース/ダッシュボード/YouTubeページなどのサムネイル更新に使います。",
+            Text = UiText.T("ニュース/ダッシュボード/YouTubeページなどのサムネイル更新に使います。", "Use this to refresh thumbnails for news, dashboards, YouTube pages, and similar pages."),
             TextWrapping = TextWrapping.Wrap,
             Foreground = SubForeground,
             Margin = new Thickness(0, 0, 0, 14)
