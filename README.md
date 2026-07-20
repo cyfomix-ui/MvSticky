@@ -1,5 +1,7 @@
 # MvSticky
 
+![MvSticky](./_Docs/images/MvSticky_Title.png)
+
 **MvSticky** は、Windows 11向けのタスクトレイ常駐型メディア付箋アプリです。テキストだけでなく、画像、動画、音声、PDF、Markdown、URLをデスクトップ上の付箋へまとめて置けます。
 
 > Current version: **v0.3.22**
