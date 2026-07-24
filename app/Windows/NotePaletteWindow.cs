@@ -1,5 +1,6 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Globalization;
 using System.Linq;
 using System.Reflection;
@@ -8,6 +9,7 @@ using System.Windows.Controls;
 using System.Windows.Controls.Primitives;
 using System.Windows.Input;
 using System.Windows.Media;
+using System.Windows.Media.Imaging;
 using MvSticky.Models;
 using WinFormsControl = System.Windows.Forms.Control;
 using WinFormsScreen = System.Windows.Forms.Screen;
@@ -18,17 +20,19 @@ namespace MvSticky.Windows;
 public sealed class NotePaletteWindow : Window
 {
     private readonly IReadOnlyList<StickyNote> _notes;
+    private readonly Dictionary<Guid, BitmapSource> _noteCaptures;
     private readonly Action<Guid?> _hoverNote;
     private readonly Action<Guid> _activateNote;
     private readonly Action<Guid> _flashNote;
-    private readonly Action<StickyNote> _showPreview;
     private readonly Action<Guid> _deleteNote;
     private readonly Action<Guid, double, double, bool> _moveNote;
     private readonly Canvas _mapCanvas;
     private readonly ListBox _listBox;
     private readonly Dictionary<Guid, Border> _mapMarkers = new();
+    private readonly Dictionary<Guid, Border> _mapMarkerOverlays = new();
     private readonly List<NotePaletteItem> _items;
     private Guid? _selectedNoteId;
+    private Guid? _hoveredNoteId;
     private StickyNote? _draggingNote;
     private Border? _draggingMarker;
     private Point _dragStartMapPoint;
@@ -58,18 +62,20 @@ public sealed class NotePaletteWindow : Window
 
     public NotePaletteWindow(
         IReadOnlyList<StickyNote> notes,
+        IReadOnlyDictionary<Guid, BitmapSource>? noteCaptures,
         Action<Guid?> hoverNote,
         Action<Guid> activateNote,
         Action<Guid> flashNote,
-        Action<StickyNote> showPreview,
         Action<Guid> deleteNote,
         Action<Guid, double, double, bool> moveNote)
     {
         _notes = notes;
+        _noteCaptures = noteCaptures is null
+            ? new Dictionary<Guid, BitmapSource>()
+            : new Dictionary<Guid, BitmapSource>(noteCaptures);
         _hoverNote = hoverNote;
         _activateNote = activateNote;
         _flashNote = flashNote;
-        _showPreview = showPreview;
         _deleteNote = deleteNote;
         _moveNote = moveNote;
         _items = _notes
@@ -78,10 +84,13 @@ public sealed class NotePaletteWindow : Window
             .ToList();
 
         Title = GetWindowTitle();
-        Width = 620;
-        Height = 430;
-        MinWidth = 460;
-        MinHeight = 320;
+        // 付箋マップを主領域として使えるサイズで開きつつ、小さい作業領域からはみ出さない。
+        var availableWidth = Math.Max(360, SystemParameters.WorkArea.Width - 40);
+        var availableHeight = Math.Max(340, SystemParameters.WorkArea.Height - 60);
+        Width = Math.Min(1060, availableWidth);
+        Height = Math.Min(620, availableHeight);
+        MinWidth = Math.Min(640, Width);
+        MinHeight = Math.Min(420, Height);
         WindowStartupLocation = WindowStartupLocation.Manual;
         ShowInTaskbar = false;
         Topmost = true;
@@ -91,8 +100,9 @@ public sealed class NotePaletteWindow : Window
         var root = new Grid { Margin = new Thickness(12), Background = WindowBackground };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         root.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1.25, GridUnitType.Star) });
-        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(220) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(68, GridUnitType.Star), MinWidth = 220 });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(6) });
+        root.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(32, GridUnitType.Star), MinWidth = 180 });
 
         var title = new TextBlock
         {
@@ -102,7 +112,7 @@ public sealed class NotePaletteWindow : Window
             Foreground = MainForeground,
             Margin = new Thickness(0, 0, 0, 8)
         };
-        Grid.SetColumnSpan(title, 2);
+        Grid.SetColumnSpan(title, 3);
         root.Children.Add(title);
 
         _mapCanvas = new Canvas
@@ -135,8 +145,8 @@ public sealed class NotePaletteWindow : Window
         {
             if (_listBox.SelectedItem is NotePaletteItem item)
             {
+                // 選択はマップとの同期だけに使い、別プレビューは開かない。
                 SelectMapMarker(item.Id);
-                _showPreview(item.Note);
             }
         };
         _listBox.MouseDoubleClick += (_, _) =>
@@ -147,15 +157,18 @@ public sealed class NotePaletteWindow : Window
                 Close();
             }
         };
-        // v0.2.96: リスト上のマウス移動では実付箋側の強調を行わない。
-        // クリック時だけ実付箋側をオレンジ枠にすることで、マウス移動中の重い再描画を避ける。
+        _listBox.PreviewMouseMove += (_, e) =>
+        {
+            var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
+            SetHoveredNote(item?.Id, scrollListIntoView: false);
+        };
+        _listBox.MouseLeave += (_, _) => SetHoveredNote(null, scrollListIntoView: false);
         _listBox.PreviewMouseLeftButtonUp += (_, e) =>
         {
             var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
             if (item is not null)
             {
                 SelectMapMarker(item.Id);
-                _hoverNote(item.Id);
             }
         };
         _listBox.PreviewMouseRightButtonUp += (_, e) =>
@@ -168,9 +181,26 @@ public sealed class NotePaletteWindow : Window
                 e.Handled = true;
             }
         };
+        var splitter = new GridSplitter
+        {
+            Width = 6,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            ResizeDirection = GridResizeDirection.Columns,
+            ResizeBehavior = GridResizeBehavior.PreviousAndNext,
+            Cursor = Cursors.SizeWE,
+            Background = new SolidColorBrush(Color.FromRgb(55, 57, 66)),
+            Margin = new Thickness(1, 0, 1, 0)
+        };
+        splitter.DragCompleted += (_, _) => RenderMap();
+        Grid.SetRow(splitter, 1);
+        Grid.SetColumn(splitter, 1);
+        root.Children.Add(splitter);
+
         Grid.SetRow(_listBox, 1);
-        Grid.SetColumn(_listBox, 1);
-        _listBox.Margin = new Thickness(8, 0, 0, 0);
+        Grid.SetColumn(_listBox, 2);
+        _listBox.Margin = new Thickness(6, 0, 0, 0);
+        ScrollViewer.SetHorizontalScrollBarVisibility(_listBox, ScrollBarVisibility.Disabled);
         root.Children.Add(_listBox);
 
         Content = root;
@@ -178,7 +208,14 @@ public sealed class NotePaletteWindow : Window
 
         Loaded += (_, _) => RenderMap();
         SizeChanged += (_, _) => RenderMap();
-        Closed += (_, _) => _hoverNote(null);
+        Closed += (_, _) =>
+        {
+            SetHoveredNote(null, scrollListIntoView: false);
+            // Captures live only for this palette session; release BitmapSource references on close.
+            _noteCaptures.Clear();
+            _mapMarkers.Clear();
+            _mapMarkerOverlays.Clear();
+        };
     }
 
     private static string GetWindowTitle()
@@ -249,18 +286,19 @@ public sealed class NotePaletteWindow : Window
         var border = new FrameworkElementFactory(typeof(Border));
         border.SetValue(Border.MarginProperty, new Thickness(2));
         border.SetValue(Border.PaddingProperty, new Thickness(7, 5, 7, 5));
-        border.SetValue(Border.BackgroundProperty, PanelBackground);
-        border.SetValue(Border.BorderBrushProperty, PanelBorder);
-        border.SetValue(Border.BorderThicknessProperty, new Thickness(1));
+        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.ItemBackground)));
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.ItemBorderBrush)));
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.ItemBorderThickness)));
         border.SetValue(Border.CornerRadiusProperty, new CornerRadius(4));
 
-        var row = new FrameworkElementFactory(typeof(StackPanel));
-        row.SetValue(StackPanel.OrientationProperty, Orientation.Horizontal);
+        var row = new FrameworkElementFactory(typeof(DockPanel));
+        row.SetValue(DockPanel.LastChildFillProperty, true);
 
         var index = new FrameworkElementFactory(typeof(TextBlock));
         index.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.IndexText)));
-        index.SetValue(FrameworkElement.WidthProperty, 34.0);
         index.SetValue(FrameworkElement.MarginProperty, new Thickness(0, 0, 6, 0));
+        index.SetValue(FrameworkElement.WidthProperty, 40.0);
+        index.SetValue(DockPanel.DockProperty, Dock.Left);
         index.SetValue(TextBlock.FontWeightProperty, FontWeights.Bold);
         index.SetValue(TextBlock.ForegroundProperty, OrangeAccent);
         index.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Right);
@@ -268,19 +306,21 @@ public sealed class NotePaletteWindow : Window
 
         var stack = new FrameworkElementFactory(typeof(StackPanel));
         stack.SetValue(StackPanel.OrientationProperty, Orientation.Vertical);
-        stack.SetValue(FrameworkElement.WidthProperty, 155.0);
+        stack.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Stretch);
 
         var title = new FrameworkElementFactory(typeof(TextBlock));
         title.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.Title)));
         title.SetValue(TextBlock.FontWeightProperty, FontWeights.SemiBold);
         title.SetValue(TextBlock.ForegroundProperty, MainForeground);
         title.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        title.SetValue(TextBlock.TextWrappingProperty, TextWrapping.NoWrap);
 
         var sub = new FrameworkElementFactory(typeof(TextBlock));
         sub.SetBinding(TextBlock.TextProperty, new System.Windows.Data.Binding(nameof(NotePaletteItem.Subtitle)));
         sub.SetValue(TextBlock.FontSizeProperty, 11.0);
         sub.SetValue(TextBlock.ForegroundProperty, SubForeground);
         sub.SetValue(TextBlock.TextTrimmingProperty, TextTrimming.CharacterEllipsis);
+        sub.SetValue(TextBlock.TextWrappingProperty, TextWrapping.NoWrap);
 
         stack.AppendChild(title);
         stack.AppendChild(sub);
@@ -362,6 +402,7 @@ public sealed class NotePaletteWindow : Window
 
         _mapCanvas.Children.Clear();
         _mapMarkers.Clear();
+        _mapMarkerOverlays.Clear();
 
         var screens = WinFormsScreen.AllScreens
             .Select(ToDipRect)
@@ -426,17 +467,70 @@ public sealed class NotePaletteWindow : Window
         {
             var nw = Math.Max(10, note.Width * scale);
             var nh = Math.Max(8, note.Height * scale);
+            var highlighted = _hoveredNoteId == note.Id || _selectedNoteId == note.Id;
+            var markerContent = new Grid
+            {
+                ClipToBounds = true,
+                IsHitTestVisible = false
+            };
+
+            if (_noteCaptures.TryGetValue(note.Id, out var capture))
+            {
+                var image = new Image
+                {
+                    Source = capture,
+                    Stretch = Stretch.UniformToFill,
+                    HorizontalAlignment = HorizontalAlignment.Stretch,
+                    VerticalAlignment = VerticalAlignment.Stretch,
+                    IsHitTestVisible = false
+                };
+                RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+                markerContent.Children.Add(image);
+            }
+
+            var overlay = new Border
+            {
+                Background = highlighted
+                    ? new SolidColorBrush(Color.FromArgb(38, 255, 156, 32))
+                    : Brushes.Transparent,
+                IsHitTestVisible = false
+            };
+            markerContent.Children.Add(overlay);
+
+            var hasCapture = _noteCaptures.ContainsKey(note.Id);
             var marker = new Border
             {
                 Width = nw,
                 Height = nh,
-                BorderBrush = _selectedNoteId == note.Id ? OrangeAccent : Accent,
-                BorderThickness = new Thickness(_selectedNoteId == note.Id ? 3 : 2),
-                Background = new SolidColorBrush(Color.FromArgb(110, 92, 132, 255)),
+                BorderBrush = highlighted ? OrangeAccent : Accent,
+                BorderThickness = new Thickness(highlighted ? 3 : 2),
+                Background = hasCapture
+                    ? Brushes.Transparent
+                    : highlighted
+                        ? new SolidColorBrush(Color.FromArgb(150, 255, 156, 32))
+                        : new SolidColorBrush(Color.FromArgb(110, 92, 132, 255)),
+                ClipToBounds = true,
+                Child = markerContent,
                 ToolTip = MakeTitle(note),
                 Tag = note.Id
             };
-            // v0.2.96: マップ上のマウス移動/ホバーでは実付箋側を強調しない。
+            marker.MouseEnter += (_, _) => SetHoveredNote(note.Id, scrollListIntoView: true);
+            marker.MouseLeave += (_, _) =>
+            {
+                if (_isDraggingMarker || ReferenceEquals(_draggingMarker, marker))
+                {
+                    return;
+                }
+
+                // 隣接マーカーへ直接移る場合、後続のMouseEnterを先に処理させて不要な解除ちらつきを避ける。
+                Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    if (_hoveredNoteId == note.Id && !marker.IsMouseOver && _draggingMarker is null)
+                    {
+                        SetHoveredNote(null, scrollListIntoView: false);
+                    }
+                }));
+            };
             marker.MouseLeftButtonDown += (_, e) =>
             {
                 SelectMapMarker(note.Id);
@@ -483,7 +577,6 @@ public sealed class NotePaletteWindow : Window
                     _dragLastMapPoint = e.GetPosition(_mapCanvas);
                     var wasDragging = _isDraggingMarker;
                     var clickedNoteId = note.Id;
-                    var clickedNote = note;
 
                     if (wasDragging)
                     {
@@ -511,8 +604,8 @@ public sealed class NotePaletteWindow : Window
                             try
                             {
                                 _moveNote(clickedNoteId, finalLeft, finalTop, true);
-                                clickedNote.Left = finalLeft;
-                                clickedNote.Top = finalTop;
+                                note.Left = finalLeft;
+                                note.Top = finalTop;
                             }
                             catch
                             {
@@ -529,11 +622,11 @@ public sealed class NotePaletteWindow : Window
                     }
                     else
                     {
+                        // シングルクリックは選択だけ。別プレビューは開かない。
                         ClearMarkerDragState();
-                        _hoverNote(clickedNoteId);
-                        _showPreview(clickedNote);
                     }
 
+                    SetHoveredNote(marker.IsMouseOver ? clickedNoteId : null, scrollListIntoView: marker.IsMouseOver);
                     e.Handled = true;
                     return;
                 }
@@ -567,6 +660,7 @@ public sealed class NotePaletteWindow : Window
                 }
 
                 ClearMarkerDragState();
+                SetHoveredNote(marker.IsMouseOver ? note.Id : null, scrollListIntoView: marker.IsMouseOver);
             };
 
             // StickyNote.Left/Top/Width/Height はWPFのDIP座標。
@@ -574,6 +668,7 @@ public sealed class NotePaletteWindow : Window
             Canvas.SetLeft(marker, ox + (note.Left - left) * scale);
             Canvas.SetTop(marker, oy + (note.Top - top) * scale);
             _mapMarkers[note.Id] = marker;
+            _mapMarkerOverlays[note.Id] = overlay;
             _mapCanvas.Children.Add(marker);
         }
     }
@@ -687,18 +782,64 @@ public sealed class NotePaletteWindow : Window
         return null;
     }
 
+    private void SetHoveredNote(Guid? noteId, bool scrollListIntoView)
+    {
+        if (_hoveredNoteId == noteId)
+        {
+            return;
+        }
+
+        var previous = _hoveredNoteId;
+        _hoveredNoteId = noteId;
+
+        var previousItem = previous is null ? null : _items.FirstOrDefault(x => x.Id == previous.Value);
+        if (previousItem is not null)
+        {
+            previousItem.IsHovered = false;
+        }
+
+        var currentItem = noteId is null ? null : _items.FirstOrDefault(x => x.Id == noteId.Value);
+        if (currentItem is not null)
+        {
+            currentItem.IsHovered = true;
+            if (scrollListIntoView)
+            {
+                _listBox.ScrollIntoView(currentItem);
+            }
+        }
+
+        UpdateMapMarkerHighlights();
+        _hoverNote(noteId);
+    }
+
     private void SelectMapMarker(Guid? noteId)
     {
         _selectedNoteId = noteId;
+        UpdateMapMarkerHighlights();
+    }
 
+    private void UpdateMapMarkerHighlights()
+    {
         foreach (var pair in _mapMarkers)
         {
-            var selected = noteId is not null && pair.Key == noteId.Value;
-            pair.Value.BorderBrush = selected ? OrangeAccent : Accent;
-            pair.Value.BorderThickness = new Thickness(selected ? 3 : 2);
-            pair.Value.Background = selected
-                ? new SolidColorBrush(Color.FromArgb(150, 255, 156, 32))
-                : new SolidColorBrush(Color.FromArgb(110, 92, 132, 255));
+            var highlighted = (_hoveredNoteId is not null && pair.Key == _hoveredNoteId.Value)
+                || (_selectedNoteId is not null && pair.Key == _selectedNoteId.Value);
+            pair.Value.BorderBrush = highlighted ? OrangeAccent : Accent;
+            pair.Value.BorderThickness = new Thickness(highlighted ? 3 : 2);
+
+            var hasCapture = _noteCaptures.ContainsKey(pair.Key);
+            pair.Value.Background = hasCapture
+                ? Brushes.Transparent
+                : highlighted
+                    ? new SolidColorBrush(Color.FromArgb(150, 255, 156, 32))
+                    : new SolidColorBrush(Color.FromArgb(110, 92, 132, 255));
+
+            if (_mapMarkerOverlays.TryGetValue(pair.Key, out var overlay))
+            {
+                overlay.Background = highlighted
+                    ? new SolidColorBrush(Color.FromArgb(38, 255, 156, 32))
+                    : Brushes.Transparent;
+            }
         }
     }
 
@@ -707,14 +848,40 @@ public sealed class NotePaletteWindow : Window
         return string.IsNullOrWhiteSpace(note.TitleText) ? UiText.T("(タイトルなし)", "(No title)") : note.TitleText.Trim();
     }
 
-    private sealed class NotePaletteItem
+    private sealed class NotePaletteItem : INotifyPropertyChanged
     {
+        private bool _isHovered;
+
         public StickyNote Note { get; }
         public Guid Id => Note.Id;
         public int Index { get; }
         public string IndexText => Index.ToString(CultureInfo.InvariantCulture) + ".";
         public string Title { get; }
         public string Subtitle { get; }
+        public Brush ItemBackground => _isHovered
+            ? new SolidColorBrush(Color.FromRgb(58, 66, 92))
+            : PanelBackground;
+        public Brush ItemBorderBrush => _isHovered ? OrangeAccent : PanelBorder;
+        public Thickness ItemBorderThickness => new(_isHovered ? 2 : 1);
+        public bool IsHovered
+        {
+            get => _isHovered;
+            set
+            {
+                if (_isHovered == value)
+                {
+                    return;
+                }
+
+                _isHovered = value;
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsHovered)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ItemBackground)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ItemBorderBrush)));
+                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(ItemBorderThickness)));
+            }
+        }
+
+        public event PropertyChangedEventHandler? PropertyChanged;
 
         public NotePaletteItem(StickyNote note, int index)
         {

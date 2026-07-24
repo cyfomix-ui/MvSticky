@@ -59,9 +59,10 @@ public sealed class DeletedNoteStore
         File.WriteAllText(tmp, json);
         File.Copy(tmp, _path, overwrite: true);
         File.Delete(tmp);
+        CleanupOrphanCaptures(list);
     }
 
-    public DeletedNoteEntry Add(StickyNote note)
+    public DeletedNoteEntry Add(StickyNote note, byte[]? capturedPng = null)
     {
         var entries = Load();
         var clone = CloneNote(note);
@@ -74,7 +75,10 @@ public sealed class DeletedNoteStore
             CapturePath = Path.Combine(_captureDir, clone.Id.ToString("N") + "_" + DateTime.Now.ToString("yyyyMMddHHmmss") + ".png")
         };
 
-        TryCreateThumbnail(entry);
+        if (!TrySaveCapturedPng(entry, capturedPng))
+        {
+            TryCreateThumbnail(entry);
+        }
         entries.Insert(0, entry);
         Save(entries);
         return entry;
@@ -89,6 +93,7 @@ public sealed class DeletedNoteStore
         note.IsEditMode = false;
         entries.RemoveAll(x => x.Id == entryId);
         Save(entries);
+        DeleteCaptureFile(entry.CapturePath);
         return note;
     }
 
@@ -98,12 +103,58 @@ public sealed class DeletedNoteStore
         var entry = entries.FirstOrDefault(x => x.Id == entryId);
         entries.RemoveAll(x => x.Id == entryId);
         Save(entries);
-        if (entry is not null && !string.IsNullOrWhiteSpace(entry.CapturePath))
+        if (entry is not null)
         {
-            try { if (File.Exists(entry.CapturePath)) File.Delete(entry.CapturePath); } catch { }
+            DeleteCaptureFile(entry.CapturePath);
         }
     }
 
+
+    private bool TrySaveCapturedPng(DeletedNoteEntry entry, byte[]? capturedPng)
+    {
+        if (capturedPng is null || capturedPng.Length == 0) return false;
+        try
+        {
+            Directory.CreateDirectory(_captureDir);
+            File.WriteAllBytes(entry.CapturePath, capturedPng);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private void CleanupOrphanCaptures(IReadOnlyCollection<DeletedNoteEntry> entries)
+    {
+        try
+        {
+            var keep = new HashSet<string>(entries
+                .Select(x => x.CapturePath)
+                .Where(x => !string.IsNullOrWhiteSpace(x))
+                .Select(Path.GetFullPath), StringComparer.OrdinalIgnoreCase);
+            foreach (var path in Directory.EnumerateFiles(_captureDir, "*.png"))
+            {
+                if (!keep.Contains(Path.GetFullPath(path))) DeleteCaptureFile(path);
+            }
+        }
+        catch
+        {
+            // Cleanup is best-effort and must not invalidate the history JSON.
+        }
+    }
+
+    private static void DeleteCaptureFile(string? path)
+    {
+        try
+        {
+            if (!string.IsNullOrWhiteSpace(path) && File.Exists(path)) File.Delete(path);
+        }
+        catch
+        {
+            // A locked preview image can be removed on a later save/cleanup pass.
+        }
+    }
     private StickyNote CloneNote(StickyNote note)
     {
         var json = JsonSerializer.Serialize(note, _jsonOptions);

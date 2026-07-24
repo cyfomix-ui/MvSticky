@@ -1,5 +1,6 @@
 using System;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using MvSticky.Services;
 using MvSticky.Windows;
@@ -13,6 +14,8 @@ public partial class App : WpfApplication
 {
     private SingleInstanceService? _singleInstance;
     private AppController? _controller;
+    private readonly CancellationTokenSource _shutdownCancellation = new();
+    private int _startupUpdateCheckStarted;
 
     protected override void OnStartup(WpfStartupEventArgs e)
     {
@@ -71,12 +74,64 @@ public partial class App : WpfApplication
         {
             _controller.CreateNoteNearCursor();
         }
+
+        _ = CheckForUpdatesAfterStartupAsync(_shutdownCancellation.Token);
+    }
+
+    private async Task CheckForUpdatesAfterStartupAsync(CancellationToken cancellationToken)
+    {
+        if (Interlocked.Exchange(ref _startupUpdateCheckStarted, 1) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            // 初期ウィンドウ生成やスプラッシュ終了と競合しないよう、短時間待ってから確認する。
+            await Task.Delay(TimeSpan.FromSeconds(2), cancellationToken);
+
+            var updateService = new UpdateService();
+            var latest = await updateService.CheckLatestAsync(cancellationToken);
+            if (latest is null || !latest.IsNewer || cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
+            await Dispatcher.InvokeAsync(() =>
+            {
+                if (cancellationToken.IsCancellationRequested || Current is null)
+                {
+                    return;
+                }
+
+                var window = new UpdateAvailableWindow(updateService, latest, cancellationToken);
+                var owner = Current.Windows
+                    .OfType<System.Windows.Window>()
+                    .FirstOrDefault(w => w.IsVisible && w is not SplashWindow && w is not UpdateAvailableWindow);
+                if (owner is not null)
+                {
+                    window.Owner = owner;
+                }
+
+                window.ShowDialog();
+            });
+        }
+        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+        {
+            // アプリ終了時は静かに中断する。
+        }
+        catch
+        {
+            // 起動時更新確認の失敗は通常起動へ影響させず、通知もしない。
+        }
     }
 
     protected override void OnExit(WpfExitEventArgs e)
     {
+        _shutdownCancellation.Cancel();
         _controller?.Dispose();
         _singleInstance?.Dispose();
+        _shutdownCancellation.Dispose();
         base.OnExit(e);
     }
 }

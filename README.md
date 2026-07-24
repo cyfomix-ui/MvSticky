@@ -1,10 +1,8 @@
 # MvSticky
 
-![MvSticky](./Assets/MvSticky_Title.png)
-
 **MvSticky** は、Windows 11向けのタスクトレイ常駐型メディア付箋アプリです。テキストだけでなく、画像、動画、音声、PDF、Markdown、URLをデスクトップ上の付箋へまとめて置けます。
 
-> Current version: **v0.3.22**
+> Current version: **v0.3.27**
 
 [English README](README.en.md)
 
@@ -28,13 +26,10 @@
 
 ## 最近の更新
 
-### v0.3.22
+### v0.3.27
 
-- `notes.json`の原子的な保存、バックアップ、破損検出、世代復旧を追加
-- 保存処理をデバウンス／直列化し、定期保存と終了時保存を強化
-- 外部ドライブへの最新／履歴バックアップを追加
-- 同一付箋内の重複メディア名／URLを防止し、安全なメディア削除確認を追加
-- 英語UIの翻訳漏れを修正し、READMEを現行仕様へ更新
+- 英語UIの動的ツールチップとWebView2配色表示の翻訳漏れを修正
+- GitHub公開用READMEを現行仕様へ更新
 
 ### v0.3.20
 
@@ -46,7 +41,7 @@
 - 自動／ライト／ダークを既定設定またはサイト別に保存
 - URLヘッダーへ現在の配色状態を表示
 
-詳細は [v0.3.22変更履歴](CHANGELOG_v0.3.22.md) と [従来の変更履歴](CHANGELOG_legacy.md) を参照してください。
+詳細な変更履歴は [CHANGELOG_legacy.md](CHANGELOG_legacy.md) と作業ログを参照してください。
 
 ## 必要環境
 

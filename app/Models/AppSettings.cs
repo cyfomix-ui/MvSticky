@@ -18,4 +18,6 @@ public sealed class AppSettings
     public DateTime? LastSuccessfulBackupAt { get; set; }
     public string LastBackupError { get; set; } = string.Empty;
     public int BackupRetentionCount { get; set; } = 20;
+    public double InlineMediaVolume { get; set; } = 0.48;
+    public bool InlineMediaContinuousPlay { get; set; }
 }

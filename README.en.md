@@ -2,7 +2,7 @@
 
 **MvSticky** is a tray-resident media sticky note app for Windows 11. It can place text, images, video, audio, PDFs, Markdown documents, and inline web pages directly on desktop notes.
 
-> Current version: **v0.3.22**
+> Current version: **v0.3.27**
 
 [日本語 README](README.ja.md)
 
@@ -26,13 +26,10 @@
 
 ## Recent changes
 
-### v0.3.22
+### v0.3.27
 
-- Added atomic `notes.json` saves, backups, corruption detection, and generation recovery
-- Debounced and serialized saves, with periodic and final-exit persistence
-- Added latest/history backups to an optional external drive
-- Prevented duplicate media names and URLs within a note and added safer media-removal confirmation
-- Fixed remaining English UI gaps and updated the READMEs for the current feature set
+- Fixed remaining English UI gaps in dynamic tooltips and WebView2 color-scheme status text
+- Rewrote the GitHub READMEs to match the current feature set
 
 ### v0.3.20
 
@@ -44,7 +41,7 @@
 - Added default and per-site color scheme settings
 - Added the effective color-scheme indicator to the URL header
 
-See the [v0.3.22 changelog](CHANGELOG_v0.3.22.md) and [legacy changelog](CHANGELOG_legacy.md) for details.
+See [CHANGELOG_legacy.md](CHANGELOG_legacy.md) and the work log for older development history.
 
 ## Requirements
 
@@ -148,7 +145,7 @@ C# source files are organized under `app`, and `App.xaml` is stored beside `App.
 
 No license has been selected yet. Add a `LICENSE` file before public release.
 
-## v0.3.22 Data protection
+## v0.3.27 Data protection
 - Writes and flushes `notes.json.tmp`, validates it by reading it back, then atomically swaps it with `File.Replace`.
 - Stops automatic saving after a damaged data file is detected and offers recovery from `.bak` or local generations.
 - Debounces text/position edits for 750 ms, saves remaining dirty data every two minutes, and saves structural changes immediately.

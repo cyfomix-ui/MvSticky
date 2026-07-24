@@ -45,6 +45,13 @@ public sealed class UpdateService
         var tagName = root.TryGetProperty("tag_name", out var tag) ? tag.GetString() ?? string.Empty : string.Empty;
         var releaseName = root.TryGetProperty("name", out var name) ? name.GetString() ?? string.Empty : string.Empty;
         var releaseUrl = root.TryGetProperty("html_url", out var htmlUrl) ? htmlUrl.GetString() ?? RepositoryUrl : RepositoryUrl;
+        var isDraft = root.TryGetProperty("draft", out var draft) && draft.ValueKind == JsonValueKind.True;
+        var isPrerelease = root.TryGetProperty("prerelease", out var prerelease) && prerelease.ValueKind == JsonValueKind.True;
+
+        if (isDraft || isPrerelease)
+        {
+            return null;
+        }
 
         var assetName = string.Empty;
         var assetUrl = string.Empty;
@@ -179,7 +186,7 @@ for ($i = 0; $i -lt 30; $i++) {
     {
         var client = new HttpClient();
         client.DefaultRequestHeaders.UserAgent.ParseAdd("MvSticky-Updater");
-        client.Timeout = TimeSpan.FromSeconds(30);
+        client.Timeout = TimeSpan.FromSeconds(10);
         return client;
     }
 

@@ -3,11 +3,41 @@ obj/
 .vs/
 *.user
 *.suo
-Assets/*.png~
+
+# Build, publish and IDE output
+**/bin/
+**/obj/
+.vs/
+TestResults/
+publish/
+artifacts/
+*.pdb
+*.user
+*.suo
+
+# Runtime/user data
+AppData/
+MediaCopies/
+ClipboardMedia/
+Playlists/
+Logs/
+notes.json*
+deleted_notes.json*
+settings.json*
+
+# Archives, temporary and secrets
 *.zip
+*.tmp
+*.bak
+*.log
+.aws/
+.azure/
+.gitconfig
+
+# Local development history and source snapshots
 _OldSource/
 _Docs/
+_Worker/
 MvSticky_worklog_*.md
 docs/_Worker/
 docs/_WorkHistory/
-.github/

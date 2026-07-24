@@ -130,11 +130,11 @@ public sealed class DeletedNoteHistoryWindow : Window
 
         _previewImage = new Image
         {
-            Width = 96,
-            Height = 96,
-            HorizontalAlignment = HorizontalAlignment.Left,
+            MaxHeight = 320,
+            MinHeight = 180,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
             Margin = new Thickness(0, 0, 0, 10),
-            Stretch = Stretch.UniformToFill
+            Stretch = Stretch.Uniform
         };
         previewStack.Children.Add(_previewImage);
 
@@ -242,7 +242,7 @@ public sealed class DeletedNoteHistoryWindow : Window
         dock.SetValue(DockPanel.LastChildFillProperty, true);
 
         var image = new FrameworkElementFactory(typeof(Image));
-        image.SetBinding(Image.SourceProperty, new System.Windows.Data.Binding(nameof(DeletedNoteView.Thumbnail)));
+        image.SetBinding(Image.SourceProperty, new System.Windows.Data.Binding(nameof(DeletedNoteView.ListThumbnail)));
         image.SetValue(Image.WidthProperty, 96.0);
         image.SetValue(Image.HeightProperty, 96.0);
         image.SetValue(Image.MarginProperty, new Thickness(0, 0, 10, 0));
@@ -318,7 +318,7 @@ public sealed class DeletedNoteHistoryWindow : Window
             return;
         }
 
-        _previewImage.Source = item.Thumbnail;
+        _previewImage.Source = item.DetailImage;
         _previewTitle.Text = item.Title;
         _previewMeta.Text = item.Meta;
         _previewBody.Text = string.IsNullOrWhiteSpace(item.FullText) ? UiText.T("本文なし", "No text") : item.FullText;
@@ -351,7 +351,8 @@ public sealed class DeletedNoteHistoryWindow : Window
         public string Meta { get; }
         public string Preview { get; }
         public string FullText { get; }
-        public ImageSource? Thumbnail { get; }
+        public ImageSource? ListThumbnail { get; }
+        public ImageSource? DetailImage { get; }
 
         public DeletedNoteView(DeletedNoteEntry entry)
         {
@@ -362,10 +363,11 @@ public sealed class DeletedNoteHistoryWindow : Window
             FullText = (entry.Note.Text ?? string.Empty).Trim();
             var preview = FullText.Replace("\r\n", " ").Replace("\n", " ").Trim();
             Preview = string.IsNullOrWhiteSpace(preview) ? UiText.T("本文なし", "No text") : preview.Length > 110 ? preview[..110] + "..." : preview;
-            Thumbnail = LoadThumbnail(entry.CapturePath);
+            ListThumbnail = LoadImage(entry.CapturePath, 96);
+            DetailImage = LoadImage(entry.CapturePath, 720);
         }
 
-        private static ImageSource? LoadThumbnail(string path)
+        private static ImageSource? LoadImage(string path, int decodeWidth)
         {
             try
             {
@@ -374,8 +376,7 @@ public sealed class DeletedNoteHistoryWindow : Window
                 image.BeginInit();
                 image.CacheOption = BitmapCacheOption.OnLoad;
                 image.UriSource = new Uri(path, UriKind.Absolute);
-                image.DecodePixelWidth = 96;
-                image.DecodePixelHeight = 96;
+                image.DecodePixelWidth = decodeWidth;
                 image.EndInit();
                 image.Freeze();
                 return image;

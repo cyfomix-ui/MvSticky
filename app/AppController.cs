@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Collections.ObjectModel;
@@ -70,6 +70,7 @@ public sealed class AppController : IDisposable
     private WinFormsContextMenuStrip? _desktopQuickMenu;
     private NotePaletteWindow? _notePaletteWindow;
     private NoteMiniPreviewWindow? _noteMiniPreviewWindow;
+    private Guid? _paletteHoveredNoteId;
     private readonly System.Windows.Threading.DispatcherTimer _saveDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
     private readonly System.Windows.Threading.DispatcherTimer _periodicSaveTimer = new() { Interval = TimeSpan.FromMinutes(2) };
     private bool _saveDirty;
@@ -137,7 +138,7 @@ public sealed class AppController : IDisposable
     {
         var p = WinFormsControl.MousePosition;
         var dip = ScreenPixelsToDips(p.X, p.Y);
-        CreateNoteAt(dip.X + 14, dip.Y + 14, startInEditMode: true);
+        CreateNoteAt(dip.X + 14, dip.Y + 14, startInEditMode: false);
     }
 
     public void CreateNoteAboveTrayIcon()
@@ -146,7 +147,7 @@ public sealed class AppController : IDisposable
         var dip = ScreenPixelsToDips(p.X, p.Y);
         var width = SafeNoteWidth();
         var height = SafeNoteHeight();
-        CreateNoteAt(dip.X - width + 42, dip.Y - height - 48, startInEditMode: true);
+        CreateNoteAt(dip.X - width + 42, dip.Y - height - 48, startInEditMode: false);
     }
 
     private void CreateNoteAt(double left, double top, bool startInEditMode)
@@ -375,7 +376,7 @@ public sealed class AppController : IDisposable
 
         protected override void OnRenderMenuItemBackground(System.Windows.Forms.ToolStripItemRenderEventArgs e)
         {
-            var color = e.Item.Selected
+            var color = e.Item.Enabled && e.Item.Selected
                 ? DrawingColor.FromArgb(52, 58, 72)
                 : DrawingColor.FromArgb(24, 24, 28);
             using var brush = new DrawingSolidBrush(color);
@@ -423,6 +424,13 @@ public sealed class AppController : IDisposable
     private WinFormsNotifyIcon CreateTrayIcon()
     {
         var menu = new WinFormsContextMenuStrip();
+        var versionItem = new System.Windows.Forms.ToolStripMenuItem(GetTrayTooltipText())
+        {
+            Enabled = false,
+            CheckOnClick = false
+        };
+        menu.Items.Add(versionItem);
+        menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add("付箋検索", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSearchDialog));
         menu.Items.Add("削除付箋履歴", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenDeletedNoteHistory));
         menu.Items.Add(new WinFormsToolStripSeparator());
@@ -537,7 +545,7 @@ public sealed class AppController : IDisposable
             WpfApplication.Current.Dispatcher.Invoke(() =>
             {
                 var dip = ScreenPixelsToDips(screenX, screenY);
-                CreateNoteAt(dip.X, dip.Y, startInEditMode: true);
+                CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
             });
         });
 
@@ -561,12 +569,17 @@ public sealed class AppController : IDisposable
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
 
+        // The palette is Topmost, so capture every visible note before showing it. This also
+        // keeps palette redraw/hover/resize operations independent from capture work.
+        WpfApplication.Current.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
+        var noteCaptures = CaptureVisibleNoteWindows();
+
         var window = new NotePaletteWindow(
             _notes.ToList(),
+            noteCaptures,
             HighlightNoteFromPalette,
             ActivateNoteFromPalette,
             FlashNoteFromPalette,
-            ShowNoteMiniPreview,
             DeleteNoteFromPalette,
             MoveNoteFromPalette);
 
@@ -587,11 +600,65 @@ public sealed class AppController : IDisposable
         window.Show();
     }
 
+    private IReadOnlyDictionary<Guid, System.Windows.Media.Imaging.BitmapSource> CaptureVisibleNoteWindows()
+    {
+        var captures = new Dictionary<Guid, System.Windows.Media.Imaging.BitmapSource>();
+
+        foreach (var note in _notes)
+        {
+            if (!_windows.TryGetValue(note.Id, out var noteWindow)
+                || !noteWindow.IsLoaded
+                || !noteWindow.IsVisible
+                || noteWindow.WindowState == System.Windows.WindowState.Minimized)
+            {
+                continue;
+            }
+
+            try
+            {
+                // WebView2/video surfaces are best represented by the composed screen image.
+                // Plain WPF notes prefer PrintWindow so unrelated overlapping windows are avoided.
+                var hasHostedOrAcceleratedContent = note.Blocks.Any(block =>
+                    block.Type is NoteBlockType.Url or NoteBlockType.Video);
+                var mode = hasHostedOrAcceleratedContent
+                    ? NoteWindowCaptureMode.ScreenThenPrintWindow
+                    : NoteWindowCaptureMode.PrintWindowThenScreen;
+
+                var png = NoteWindowCaptureService.TryCapturePng(noteWindow, 160, 640, mode);
+                var bitmap = NoteWindowCaptureService.TryCreateBitmapSource(png);
+                if (bitmap is not null)
+                {
+                    captures[note.Id] = bitmap;
+                }
+            }
+            catch
+            {
+                // One inaccessible/closing note falls back to the palette's solid marker.
+            }
+        }
+
+        return captures;
+    }
+
     private void HighlightNoteFromPalette(Guid? noteId)
     {
-        foreach (var pair in _windows.ToList())
+        if (_paletteHoveredNoteId == noteId)
         {
-            pair.Value.SetPaletteHighlight(noteId is not null && pair.Key == noteId.Value);
+            return;
+        }
+
+        var previous = _paletteHoveredNoteId;
+        _paletteHoveredNoteId = noteId;
+
+        // 対象が変わったときだけ前後2枚を更新し、MouseMoveごとの全付箋再描画を避ける。
+        if (previous is not null && _windows.TryGetValue(previous.Value, out var previousWindow))
+        {
+            previousWindow.SetPaletteHoverHighlight(false);
+        }
+
+        if (noteId is not null && _windows.TryGetValue(noteId.Value, out var currentWindow))
+        {
+            currentWindow.SetPaletteHoverHighlight(true);
         }
     }
 
@@ -969,7 +1036,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
-                Text = UiText.T("MvSticky v0.3.22\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.22\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
+                Text = UiText.T("MvSticky v0.3.24\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.24\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
             loaded.Add(first);
@@ -1149,7 +1216,9 @@ public sealed class AppController : IDisposable
             {
                 try
                 {
-                    _deletedNoteStore.Add(note);
+                    // The confirmation dialog is already closed here, so capture the actual note before closing it.
+                    var capturedPng = NoteWindowCaptureService.TryCapturePng(window);
+                    _deletedNoteStore.Add(note, capturedPng);
                 }
                 catch
                 {
