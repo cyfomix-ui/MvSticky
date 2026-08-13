@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.ObjectModel;
 
 namespace MvSticky.Models;
@@ -9,6 +9,7 @@ public sealed class StickyNote
     public DateTime CreatedAt { get; set; } = DateTime.Now;
     public string TitleText { get; set; } = string.Empty;
     public string Text { get; set; } = string.Empty;
+    public string FormattedTextXamlPackage { get; set; } = string.Empty;
     public string Color { get; set; } = "#FFFFF3A3";
     public string FontFamily { get; set; } = "Yu Gothic UI";
     public double FontSize { get; set; } = 15;
@@ -17,7 +18,7 @@ public sealed class StickyNote
     public string TitleFontColor { get; set; } = string.Empty;
     public double CardFontSize { get; set; } = 0;
     public string CardFontColor { get; set; } = string.Empty;
-    public double TimestampFontSize { get; set; } = 9;
+    public double TimestampFontSize { get; set; } = 10.8;
     public string TimestampFontColor { get; set; } = string.Empty;
     public double Left { get; set; } = 120;
     public double Top { get; set; } = 120;
@@ -29,6 +30,8 @@ public sealed class StickyNote
     public bool IsUserSized { get; set; } = false;
     public bool Topmost { get; set; } = false;
     public bool IsEditMode { get; set; } = false;
+    public bool StickySaverDisabled { get; set; } = false;
+    public int ManualOpacityPercent { get; set; } = 0;
     public double PanelOpacity { get; set; } = 1.0;
     public bool ReminderEnabled { get; set; } = false;
     public string ReminderMode { get; set; } = "OneTime";
@@ -42,5 +45,14 @@ public sealed class StickyNote
     public string ReminderSoundPath { get; set; } = string.Empty;
     public DateTime? ReminderLastFiredAt { get; set; } = null;
     public ObservableCollection<NoteBlock> Blocks { get; set; } = new();
+    public ObservableCollection<NoteOverlayItem> OverlayItems { get; set; } = new();
     public DateTime UpdatedAt { get; set; } = DateTime.Now;
+    public bool CloudSyncEnabled { get; set; } = false;
+    public string CloudSyncState { get; set; } = "Disabled";
+    public DateTime? CloudLastSyncedAtUtc { get; set; }
+    public string CloudLastError { get; set; } = string.Empty;
+    public long CloudRevision { get; set; } = 0;
+    public bool CloudFileExists { get; set; } = false;
+    public int CloudSyncProgressPercent { get; set; } = 0;
+    public string CloudAccountKey { get; set; } = string.Empty;
 }

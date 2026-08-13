@@ -1,0 +1,20 @@
+name: CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+
+jobs:
+  pc-build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Build PC app without official Cloud configuration
+        shell: pwsh
+        run: ./BuildPC.ps1 -Configuration Release
+      - name: Test PC Google Drive integration
+        run: dotnet test tests/MvSticky.Cloud.Tests/MvSticky.Cloud.Tests.csproj -c Release

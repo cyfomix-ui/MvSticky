@@ -26,4 +26,6 @@
     <article class="card"><h3>Japanese / English UI</h3><p>Japanese UI is used on Japanese Windows. Other display languages fall back to English.</p></article>
   </section>
   <div class="note">Most data is stored under <code>%APPDATA%\MvSticky</code>. Large media files may require significant copy space.</div>
-</main></body></html>
+</main><section><h2>Google Drive Cloud Transfer</h2><p>Send one note manually from its context menu. Google sign-in starts only on the first explicit transfer/login request. The default limit is 256 MB; over-limit notes are not uploaded. Media categories are configurable. Passwords are never stored and OAuth tokens are protected with Windows DPAPI. Cloud Transfer is separate from recovery backups. OneDrive is planned for a future release.</p></section>
+<section><h2>Sample data distribution</h2><p>Since v0.5.62, <code>SamplePack.ps1</code> at the repository root can generate the public PWA sample files under <code>mobile-pwa/public/samples/&lt;samplePackId&gt;/sample-pack.json</code> and <code>media/</code> from <code>_SampleSource/sample-source.json</code>. The Settings screen can import the sample notes and media into the currently connected Google Drive appDataFolder. Local source paths are not written to Drive.</p></section>
+</body></html>

@@ -328,8 +328,17 @@ public sealed partial class StickyNoteWindow
             HorizontalAlignment = HorizontalAlignment.Center,
             VerticalAlignment = VerticalAlignment.Center
         };
-        Grid.SetColumn(controls, 1);
-        rowButtons.Children.Add(controls);
+        var controlsScaler = new Viewbox
+        {
+            Tag = "MvStickyPlaybackControl",
+            Stretch = Stretch.Uniform,
+            StretchDirection = StretchDirection.DownOnly,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = controls
+        };
+        Grid.SetColumn(controlsScaler, 1);
+        rowButtons.Children.Add(controlsScaler);
 
         controls.Children.Add(PlayerButton("⏮", () => PlayAdjacentStickyMedia(-1), UiText.T("前の曲", "Previous"), compact ? 44 : 50));
         controls.Children.Add(PlayerButton("10↺", () => SeekStickyMedia(-10), UiText.T("10秒戻る", "Back 10 seconds"), compact ? 38 : 44, accent: true, fontSize: compact ? 12 : 13));

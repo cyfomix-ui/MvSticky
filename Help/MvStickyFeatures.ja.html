@@ -27,4 +27,6 @@
     <article class="card"><h3>日本語/英語UI</h3><p>OS表示言語が日本語なら日本語、非日本語環境では英語へ自動フォールバックします。</p></article>
   </section>
   <div class="note">保存先は主に <code>%APPDATA%\MvSticky</code> です。大きな動画や音声を貼り付ける場合は、コピー容量に注意してください。</div>
-</main></body></html>
+</main><section><h2>Google Drive Cloud転送</h2><p>付箋の右クリックメニューから、付箋1件をGoogle Driveへ手動転送できます。初回転送時だけGoogle公式ログインを開きます。既定上限は256MBで、超過時は何も転送しません。画像・文書・音声・動画・その他添付を種類別に選択できます。パスワードは保存せず、OAuthトークンはWindows DPAPIで暗号化します。復旧用バックアップとは別機能です。OneDriveは将来対応予定です。</p></section>
+<section><h2>サンプルデータの配布</h2><p>v0.5.62以降は、リポジトリルートの <code>SamplePack.ps1</code> で <code>_SampleSource/sample-source.json</code> からPWA公開用の <code>mobile-pwa/public/samples/&lt;samplePackId&gt;/sample-pack.json</code> と <code>media/</code> を生成できます。PWAの設定画面にある「サンプルをDriveへ取り込む」を押すと、現在接続中のGoogleアカウントのDrive appDataFolderへサンプル付箋とメディアをコピーします。ローカル実パスはDriveへ書き込みません。</p></section>
+</body></html>

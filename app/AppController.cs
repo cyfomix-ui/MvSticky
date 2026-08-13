@@ -7,6 +7,9 @@ using System.IO;
 using System.Reflection;
 using System.Runtime.InteropServices;
 using System.Text;
+using System.Text.Json;
+using System.Threading;
+using System.Threading.Tasks;
 using DrawingBitmap = System.Drawing.Bitmap;
 using DrawingColor = System.Drawing.Color;
 using DrawingFont = System.Drawing.Font;
@@ -18,6 +21,7 @@ using DrawingPen = System.Drawing.Pen;
 using DrawingPoint = System.Drawing.Point;
 using DrawingSolidBrush = System.Drawing.SolidBrush;
 using MvSticky.Models;
+using MvSticky.Cloud;
 using MvSticky.Services;
 using MvSticky.Windows;
 using WpfVisualTreeHelper = System.Windows.Media.VisualTreeHelper;
@@ -56,8 +60,20 @@ public sealed class AppController : IDisposable
     private readonly DeletedNoteStore _deletedNoteStore = new();
     private readonly SettingsStore _settingsStore = new();
     private readonly ExternalBackupService _externalBackupService = new();
+    private readonly ICloudTransferService _cloudTransferService = new GoogleDriveCloudService();
+    private readonly CloudTransferCoordinator _cloudTransferCoordinator = new();
+    private readonly CloudSyncQueueStore _cloudSyncQueue = new();
+    private readonly CloudTransferLogStore _cloudTransferLog = new();
+    private readonly ActivityLogService _activityLog = new();
+    private readonly CloudBackgroundSyncService _cloudBackgroundSync;
+    private readonly HashSet<Guid> _cloudTransfersInProgress = new();
     private readonly ObservableCollection<StickyNote> _notes = new();
     private readonly Dictionary<Guid, StickyNoteWindow> _windows = new();
+    private readonly HashSet<Guid> _desktopSelectedNoteIds = new();
+    private readonly Dictionary<Guid, (double Left, double Top)> _desktopGroupDragStartPositions = new();
+    private Guid? _desktopPrimarySelectedNoteId;
+    private Guid? _desktopGroupDragLeaderId;
+    private bool _applyingDesktopGroupDrag;
     private readonly WinFormsNotifyIcon _trayIcon;
     private WinFormsTimer? _traySingleClickTimer;
     private AppSettings _settings;
@@ -70,9 +86,22 @@ public sealed class AppController : IDisposable
     private WinFormsContextMenuStrip? _desktopQuickMenu;
     private NotePaletteWindow? _notePaletteWindow;
     private NoteMiniPreviewWindow? _noteMiniPreviewWindow;
+    private CloudDriveManagerWindow? _cloudDriveManagerWindow;
+    private CloudConnectionManagerWindow? _cloudConnectionManagerWindow;
     private Guid? _paletteHoveredNoteId;
     private readonly System.Windows.Threading.DispatcherTimer _saveDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
     private readonly System.Windows.Threading.DispatcherTimer _periodicSaveTimer = new() { Interval = TimeSpan.FromMinutes(2) };
+    private readonly System.Windows.Threading.DispatcherTimer _stickySaverIdleTimer = new() { Interval = TimeSpan.FromSeconds(1) };
+    private readonly System.Windows.Threading.DispatcherTimer _stickySaverFadeTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
+    private readonly Dictionary<Guid, StickySaverNoteState> _stickySaverStates = new();
+
+    private sealed class StickySaverNoteState
+    {
+        public DateTime LastActivityAt { get; set; } = DateTime.Now;
+        public double Opacity { get; set; } = 1.0;
+        public bool Fading { get; set; }
+        public bool Dimmed { get; set; }
+    }
     private bool _saveDirty;
     private bool _saveInProgress;
     private bool _saveAgain;
@@ -91,14 +120,79 @@ public sealed class AppController : IDisposable
 
     public AppController(bool suppressWelcomeNote = false)
     {
+        _cloudBackgroundSync = new CloudBackgroundSyncService(_cloudSyncQueue, _cloudTransferLog, ProcessCloudSyncJobAsync);
+        _cloudBackgroundSync.StateChanged += OnCloudSyncStateChanged;
         _settings = _settingsStore.Load();
         _trayIcon = CreateTrayIcon();
         _saveDebounceTimer.Tick += (_, _) => { _saveDebounceTimer.Stop(); SaveNow(); };
         _periodicSaveTimer.Tick += (_, _) => { if (_saveDirty) SaveNow(); };
         _periodicSaveTimer.Start();
+        _stickySaverIdleTimer.Tick += (_, _) => CheckStickySaverIdle();
+        _stickySaverFadeTimer.Tick += (_, _) => AdvanceStickySaverFade();
+        System.Windows.Input.InputManager.Current.PreProcessInput += OnGlobalPreProcessInput;
+        _stickySaverIdleTimer.Start();
         LoadNotes(createWelcomeNote: !suppressWelcomeNote);
         PromptForBackupDirectoryIfNeeded();
         InstallDesktopTripleClickHook();
+        _cloudBackgroundSync.StartManualOnly();
+        _activityLog.Write("Info", "Cloud", "同期サービス開始（手動実行モード）");
+    }
+
+
+    private void OnCloudSyncStateChanged(object? sender, CloudSyncStateChangedEventArgs e)
+    {
+        WpfApplication.Current.Dispatcher.BeginInvoke(() =>
+        {
+            var note = _notes.FirstOrDefault(n => n.Id == e.NoteId);
+            if (note is null) return;
+            note.CloudSyncState = e.State;
+            note.CloudSyncProgressPercent = Math.Clamp(e.Percent, 0, 100);
+            note.CloudLastError = e.State is "Failed" or "ReconnectRequired" ? e.Message : string.Empty;
+            if (e.State == "Completed") { note.CloudLastSyncedAtUtc = DateTime.UtcNow; note.CloudFileExists = true; }
+            if (_windows.TryGetValue(e.NoteId, out var window)) window.UpdateCloudSyncProgress(e.State, e.Percent);
+            RequestSave();
+        });
+    }
+
+    private async Task<CloudSyncExecutionResult> ProcessCloudSyncJobAsync(CloudSyncJob job, IProgress<CloudTransferProgress> progress, CancellationToken cancellationToken)
+    {
+        var note = WpfApplication.Current.Dispatcher.Invoke(() => _notes.FirstOrDefault(n => n.Id == job.NoteId));
+        if (note is null) return new CloudSyncExecutionResult { State = "Failed", Message = "対象付箋が見つかりません。" };
+        if (job.Kind == CloudSyncJobKind.DeleteNote)
+        {
+            var deleted = await _cloudTransferService.DeleteManagedNoteAsync(job.NoteId, progress, cancellationToken).ConfigureAwait(false);
+            if (deleted.Success)
+            {
+                WpfApplication.Current.Dispatcher.Invoke(() =>
+                {
+                    _settings.CloudTransferredNoteIds.Remove(job.NoteId);
+                    _settingsStore.Save(_settings);
+                    note.CloudFileExists = false;
+                    note.CloudLastSyncedAtUtc = null;
+                    note.CloudSyncState = "Disabled";
+                    note.CloudSyncProgressPercent = 0;
+                    RequestSave();
+                });
+                return new CloudSyncExecutionResult { Success = true, State = "Deleted", Message = UiText.T("ドライブから削除しました。", "Deleted from Drive.") };
+            }
+            return new CloudSyncExecutionResult { Retryable = !deleted.Cancelled, State = deleted.Cancelled ? "Cancelled" : "RetryWaiting", Message = deleted.ErrorMessage };
+        }
+        if (!note.CloudSyncEnabled) return new CloudSyncExecutionResult { Success = true, State = "Disabled", Message = "同期対象外" };
+        if (!_settings.CloudTransferEnabled) return new CloudSyncExecutionResult { Retryable = true, State = "Paused", Message = "Cloud転送設定が無効です。" };
+        if (!GoogleOAuthConfiguration.IsOfficialCloudBuild) return new CloudSyncExecutionResult { State = "Failed", ErrorCode = "CLOUD_GOOGLE_NOT_INCLUDED", Message = "公式Cloudビルドではありません。" };
+        if (!_cloudTransferService.IsAuthenticated) return new CloudSyncExecutionResult { Retryable = true, State = "ReconnectRequired", Message = "Google Driveへ再接続してください。" };
+        StickyNoteWindow? window = null;
+        WpfApplication.Current.Dispatcher.Invoke(() => { _windows.TryGetValue(job.NoteId, out window); window?.FlushToModel(); });
+        var preparation = WpfApplication.Current.Dispatcher.Invoke(() => _cloudTransferCoordinator.Prepare(note, _settings, window));
+        if (!preparation.IsWithinLimit) return new CloudSyncExecutionResult { State = "SizeExceeded", Message = $"転送上限 {preparation.LimitMb} MBを超えています。" };
+        var result = await _cloudTransferService.TransferNoteAsync(preparation.Package, progress, cancellationToken).ConfigureAwait(false);
+        if (preparation.PreviewGenerationFailed)
+            return new CloudSyncExecutionResult { Success = false, Retryable = true, State = "Partial", ErrorCode = "PREVIEW_GENERATION_FAILED", Message = "一部同期・プレビュー生成失敗: " + preparation.PreviewError };
+        if (result.Success) return new CloudSyncExecutionResult { Success = true, State = "Completed", Message = "同期済" };
+        if (result.PartialSuccess) return new CloudSyncExecutionResult { Success = false, Retryable = true, State = "Partial", ErrorCode = result.ErrorCode, Message = "一部同期・" + result.ErrorMessage };
+        if (result.Cancelled) return new CloudSyncExecutionResult { Retryable = true, State = "RetryWaiting", Message = "転送が中断されました。" };
+        var reconnect = result.ErrorMessage.Contains("401", StringComparison.OrdinalIgnoreCase) || result.ErrorMessage.Contains("Unauthorized", StringComparison.OrdinalIgnoreCase);
+        return new CloudSyncExecutionResult { Retryable = !reconnect, State = reconnect ? "ReconnectRequired" : "RetryWaiting", Message = result.ErrorMessage };
     }
 
     private void PromptForBackupDirectoryIfNeeded()
@@ -150,7 +244,7 @@ public sealed class AppController : IDisposable
         CreateNoteAt(dip.X - width + 42, dip.Y - height - 48, startInEditMode: false);
     }
 
-    private void CreateNoteAt(double left, double top, bool startInEditMode)
+    private StickyNote CreateNoteAt(double left, double top, bool startInEditMode)
     {
         var width = SafeNoteWidth();
         var height = SafeNoteHeight();
@@ -173,10 +267,12 @@ public sealed class AppController : IDisposable
         _notes.Add(note);
         ShowNote(note);
         Save();
+        return note;
     }
 
     public void ShowAllNotes()
     {
+        RestoreStickySaverVisibility(resetIdleTimer: true);
         foreach (var note in _notes)
         {
             ShowNote(note);
@@ -278,7 +374,7 @@ public sealed class AppController : IDisposable
         UiText.ApplyToToolStrip(menu);
         menu.BackColor = DrawingColor.FromArgb(24, 24, 28);
         menu.ForeColor = DrawingColor.WhiteSmoke;
-        menu.Font = new DrawingFont("Yu Gothic UI", 8.5f, DrawingFontStyle.Regular);
+        menu.Font = new DrawingFont("Yu Gothic UI", 10.2f, DrawingFontStyle.Regular);
         menu.ShowImageMargin = false;
         menu.Renderer = new DarkToolStripRenderer();
         AttachRoundedWinFormsMenuRegion(menu);
@@ -293,8 +389,8 @@ public sealed class AppController : IDisposable
     {
         item.BackColor = DrawingColor.FromArgb(24, 24, 28);
         item.ForeColor = item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166);
-        item.Font = new DrawingFont("Yu Gothic UI", 8.5f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
-        item.Padding = new System.Windows.Forms.Padding(6, 2, 6, 2);
+        item.Font = new DrawingFont("Yu Gothic UI", 10.2f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
+        item.Padding = new System.Windows.Forms.Padding(8, 4, 8, 4);
 
         if (item is System.Windows.Forms.ToolStripMenuItem menuItem)
         {
@@ -389,6 +485,39 @@ public sealed class AppController : IDisposable
             base.OnRenderItemText(e);
         }
 
+        protected override void OnRenderItemCheck(System.Windows.Forms.ToolStripItemImageRenderEventArgs e)
+        {
+            if (e.Item is not System.Windows.Forms.ToolStripMenuItem item || !item.Checked)
+            {
+                return;
+            }
+
+            var rect = e.ImageRectangle;
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                rect = new System.Drawing.Rectangle(4, Math.Max(2, (e.Item.Height - 18) / 2), 18, 18);
+            }
+
+            using var background = new DrawingSolidBrush(DrawingColor.FromArgb(54, 82, 138));
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillEllipse(background, rect);
+
+            using var pen = new DrawingPen(DrawingColor.White, 2.2f)
+            {
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+            };
+            var x = rect.Left;
+            var y = rect.Top;
+            e.Graphics.DrawLines(pen, new[]
+            {
+                new DrawingPoint(x + 4, y + rect.Height / 2),
+                new DrawingPoint(x + 8, y + rect.Height - 5),
+                new DrawingPoint(x + rect.Width - 4, y + 4)
+            });
+        }
+
         protected override void OnRenderSeparator(System.Windows.Forms.ToolStripSeparatorRenderEventArgs e)
         {
             using var pen = new DrawingPen(DrawingColor.FromArgb(78, 82, 96));
@@ -431,44 +560,45 @@ public sealed class AppController : IDisposable
         };
         menu.Items.Add(versionItem);
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add("付箋検索", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSearchDialog));
-        menu.Items.Add("削除付箋履歴", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenDeletedNoteHistory));
+        menu.Items.Add(UiText.T("ドライブ管理", "Drive Manager"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenCloudDriveManager));
+        menu.Items.Add(UiText.T("接続管理", "Connection Manager"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenCloudConnectionManager));
+
+        var logMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("ログ表示", "Logs"));
+        logMenu.DropDownItems.Add(UiText.T("転送", "Transfer"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => new MvSticky.Windows.StructuredLogWindow("MvSticky 転送ログ", _cloudTransferLog.LogFilePath).Show()));
+        logMenu.DropDownItems.Add(UiText.T("動作", "Activity"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => new MvSticky.Windows.StructuredLogWindow("MvSticky 動作ログ", _activityLog.LogFilePath).Show()));
+        menu.Items.Add(logMenu);
+
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add("新規付箋", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(CreateNoteAboveTrayIcon));
-        menu.Items.Add("全付箋を表示", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(ShowAllNotes));
-        menu.Items.Add("全付箋を貼付け", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(PlaceAllShownNotesBehind));
-        menu.Items.Add("メインモニタに移動", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(MoveAllNotesToPrimaryMonitor));
+        menu.Items.Add(UiText.T("Localフォルダを開く", "Open local folder"), null, (_, _) => Process.Start("explorer.exe", _store.DataDirectory));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(UiText.T("付箋検索", "Search notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSearchDialog));
+        menu.Items.Add(UiText.T("削除付箋履歴", "Deleted note history"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenDeletedNoteHistory));
         menu.Items.Add(new WinFormsToolStripSeparator());
 
-        menu.Items.Add("デスクトップ右クリックに『新規付箋』を追加", null, (_, _) =>
-        {
-            try
-            {
-                ShellContextMenuService.RegisterDesktopMenu();
-                WpfMessageBox.Show(UiText.T("デスクトップ/フォルダ背景の右クリックメニューに『MvSticky 新規付箋』を追加しました。\n\nWin11では『その他のオプションを確認』側に表示される場合があります。", "Added 'New MvSticky note' to the desktop/folder background context menu.\n\nOn Windows 11 it may appear under 'Show more options'."), "MvSticky");
-            }
-            catch (Exception ex)
-            {
-                WpfMessageBox.Show(UiText.T("登録に失敗しました。\n", "Registration failed.\n") + ex.Message, "MvSticky");
-            }
-        });
-        menu.Items.Add("デスクトップ右クリックから削除", null, (_, _) =>
-        {
-            ShellContextMenuService.UnregisterDesktopMenu();
-            WpfMessageBox.Show(UiText.T("デスクトップ右クリックメニューから削除しました。", "Removed it from the desktop context menu."), "MvSticky");
-        });
-        menu.Items.Add(new WinFormsToolStripSeparator());
+        var arrangeMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("付箋整列", "Arrange notes"));
+        arrangeMenu.DropDownItems.Add(UiText.T("全付箋表示", "Show all notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(ShowAllNotes));
+        arrangeMenu.DropDownItems.Add(UiText.T("全付箋非表示", "Hide all notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(HideAllNotes));
+        arrangeMenu.DropDownItems.Add(new WinFormsToolStripSeparator());
+        arrangeMenu.DropDownItems.Add(UiText.T("並べて整列", "Tile notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(ArrangeNotesAcrossMonitors));
+        arrangeMenu.DropDownItems.Add(UiText.T("メインモニタに移動", "Move to primary monitor"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(MoveAllNotesToPrimaryMonitor));
+        menu.Items.Add(arrangeMenu);
 
-        menu.Items.Add("保存フォルダを開く", null, (_, _) => Process.Start("explorer.exe", _store.DataDirectory));
+        var positionMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("位置設定", "Position presets"));
+        positionMenu.DropDownItems.Add(UiText.T("ジオメトリ保存", "Save geometry"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(SaveGeometryPreset));
+        var loadGeometryMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("ジオメトリ呼出", "Load geometry"));
+        loadGeometryMenu.DropDownOpening += (_, _) => PopulateGeometryLoadMenu(loadGeometryMenu);
+        positionMenu.DropDownItems.Add(loadGeometryMenu);
+        menu.Items.Add(positionMenu);
+
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add("MvStickyについて", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenAbout));
-        var helpMenu = new System.Windows.Forms.ToolStripMenuItem("Help");
-        helpMenu.DropDownItems.Add("MvStickyでできること", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Features)));
-        helpMenu.DropDownItems.Add("MvStickyの使い方", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Usage)));
+        menu.Items.Add(UiText.T("設定", "Settings"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSettings));
+        menu.Items.Add(UiText.T("MvStickyについて", "About MvSticky"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenAbout));
+        var helpMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("Help", "Help"));
+        helpMenu.DropDownItems.Add(UiText.T("MvStickyでできること", "What MvSticky can do"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Features)));
+        helpMenu.DropDownItems.Add(UiText.T("MvStickyの使い方", "How to use MvSticky"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Usage)));
         menu.Items.Add(helpMenu);
-        menu.Items.Add("設定", null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSettings));
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add("終了", null, (_, _) => Exit());
+        menu.Items.Add(UiText.T("終了", "Exit"), null, (_, _) => Exit());
 
         ApplyDarkWinFormsMenuStyle(menu);
 
@@ -486,32 +616,24 @@ public sealed class AppController : IDisposable
         _traySingleClickTimer.Tick += (_, _) =>
         {
             _saveDebounceTimer.Stop();
-        _periodicSaveTimer.Stop();
-        _traySingleClickTimer?.Stop();
+            _periodicSaveTimer.Stop();
+            _traySingleClickTimer?.Stop();
             WpfApplication.Current.Dispatcher.BeginInvoke(ShowNotePalette);
         };
 
         icon.MouseClick += (_, e) =>
         {
-            if (e.Button != System.Windows.Forms.MouseButtons.Left)
-            {
-                return;
-            }
-
-            // NotifyIcon はダブルクリック時にも先に MouseClick を通知するため、
-            // シングルクリック処理をダブルクリック判定時間だけ保留する。
+            if (e.Button != System.Windows.Forms.MouseButtons.Left) return;
             _saveDebounceTimer.Stop();
-        _periodicSaveTimer.Stop();
-        _traySingleClickTimer?.Stop();
+            _periodicSaveTimer.Stop();
+            _traySingleClickTimer?.Stop();
             _traySingleClickTimer?.Start();
         };
         icon.DoubleClick += (_, _) =>
         {
-            // ダブルクリック時は保留中の付箋マップ表示を必ず取り消し、
-            // 新規付箋だけを作成する。
             _saveDebounceTimer.Stop();
-        _periodicSaveTimer.Stop();
-        _traySingleClickTimer?.Stop();
+            _periodicSaveTimer.Stop();
+            _traySingleClickTimer?.Stop();
             WpfApplication.Current.Dispatcher.BeginInvoke(CreateNoteAboveTrayIcon);
         };
         return icon;
@@ -519,7 +641,6 @@ public sealed class AppController : IDisposable
 
     private void ShowDesktopQuickMenu(int screenX, int screenY)
     {
-        // 既存メニューが残っている場合も、アプリ終了やDisposeはせずメニューだけ閉じる。
         _desktopQuickMenu?.Close();
 
         var menu = new WinFormsContextMenuStrip
@@ -540,7 +661,7 @@ public sealed class AppController : IDisposable
         titleItem.Font = new DrawingFont(titleItem.Font, DrawingFontStyle.Bold);
         menu.Items.Add(new WinFormsToolStripSeparator());
 
-        menu.Items.Add("新規付箋", null, (_, _) =>
+        menu.Items.Add(UiText.T("新  規  付  箋", "New note"), null, (_, _) =>
         {
             WpfApplication.Current.Dispatcher.Invoke(() =>
             {
@@ -548,20 +669,143 @@ public sealed class AppController : IDisposable
                 CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
             });
         });
+        menu.Items.Add(UiText.T("クリックボードから新規付箋", "New note from clipboard"), null, (_, _) =>
+        {
+            WpfApplication.Current.Dispatcher.Invoke(() => CreateQuickClipboardNote(screenX, screenY));
+        });
+        menu.Items.Add(UiText.T("矩形指定で新規付箋", "New note from selected region"), null, (_, _) =>
+        {
+            WpfApplication.Current.Dispatcher.Invoke(() => CreateWindowCaptureNote(screenX, screenY));
+        });
 
         menu.Items.Add(new WinFormsToolStripSeparator());
-
-        menu.Items.Add("付箋検索", null, (_, _) =>
+        menu.Items.Add(UiText.T("矩  形  録  画", "Region recording"), null, (_, _) =>
         {
-            WpfApplication.Current.Dispatcher.Invoke(OpenSearchDialog);
+            WpfApplication.Current.Dispatcher.BeginInvoke(LaunchWindowsRegionCapture);
         });
-        menu.Items.Add("削除付箋履歴", null, (_, _) =>
+
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(UiText.T("全付箋非表示", "Hide all notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(HideAllNotes));
+        menu.Items.Add(UiText.T("全付箋再表示", "Show all notes again"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(ShowAllNotes));
+
+        var saverItem = new System.Windows.Forms.ToolStripMenuItem(UiText.T("付 箋 セ ー バ ー", "Sticky Saver"))
         {
-            WpfApplication.Current.Dispatcher.Invoke(OpenDeletedNoteHistory);
+            Checked = _settings.StickySaverEnabled,
+            CheckState = _settings.StickySaverEnabled
+                ? System.Windows.Forms.CheckState.Checked
+                : System.Windows.Forms.CheckState.Unchecked,
+            CheckOnClick = false
+        };
+        saverItem.Click += (_, _) => WpfApplication.Current.Dispatcher.Invoke(ToggleStickySaver);
+        menu.Items.Add(saverItem);
+
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(UiText.T("クイックジオメトリ保存", "Quick geometry save"), null, (_, _) =>
+        {
+            WpfApplication.Current.Dispatcher.Invoke(SaveQuickGeometryTimestamped);
+        });
+        menu.Items.Add(UiText.T("最新ジオメトリ整列", "Arrange with latest geometry"), null, (_, _) =>
+        {
+            WpfApplication.Current.Dispatcher.Invoke(LoadLatestGeometryPreset);
         });
 
         ApplyDarkWinFormsMenuStyle(menu);
+        // このトリプルクリックメニューでは付箋セーバーのON/OFFを
+        // 左側の標準チェック欄で明示する。ShowImageMargin=falseだけでは
+        // Checked=trueでもチェック欄ごと隠れるため、CheckMarginを有効化する。
+        menu.ShowCheckMargin = true;
         menu.Show(new DrawingPoint(screenX, screenY));
+    }
+
+    private void CreateQuickClipboardNote(int screenX, int screenY)
+    {
+        var dip = ScreenPixelsToDips(screenX, screenY);
+        var note = CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
+        try
+        {
+            if (System.Windows.Clipboard.ContainsText())
+            {
+                note.Text = System.Windows.Clipboard.GetText();
+            }
+            else if (System.Windows.Clipboard.ContainsImage())
+            {
+                var image = System.Windows.Clipboard.GetImage();
+                if (image is not null)
+                {
+                    var path = MediaStorageService.SaveClipboardImage(image);
+                    note.Blocks.Add(CreateQuickMediaBlock(path, path, fill: true));
+                }
+            }
+            else if (System.Windows.Clipboard.ContainsFileDropList())
+            {
+                foreach (var path in System.Windows.Clipboard.GetFileDropList().Cast<string>().Where(File.Exists))
+                {
+                    var stored = MediaStorageService.CopyFileToMediaStore(path);
+                    note.Blocks.Add(CreateQuickMediaBlock(stored, path, fill: false));
+                }
+            }
+            note.UpdatedAt = DateTime.Now;
+            if (_windows.TryGetValue(note.Id, out var window)) window.RefreshFromModel();
+            Save();
+        }
+        catch { }
+    }
+
+
+    private void CreateWindowCaptureNote(int screenX, int screenY)
+    {
+        using var selector = new ScreenRegionSelectorForm();
+        if (selector.ShowDialog() != System.Windows.Forms.DialogResult.OK || selector.SelectedRegion.Width < 2 || selector.SelectedRegion.Height < 2) return;
+        var region = selector.SelectedRegion;
+        using var bitmap = new DrawingBitmap(region.Width, region.Height);
+        using (var graphics = DrawingGraphics.FromImage(bitmap)) graphics.CopyFromScreen(region.Location, DrawingPoint.Empty, region.Size);
+        var folder = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MvSticky", "NoteCaptures");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, $"Window-{DateTime.Now:yyyyMMdd-HHmmss}.png");
+        bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        var dip = ScreenPixelsToDips(screenX, screenY);
+        var note = CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
+        note.Blocks.Add(CreateQuickMediaBlock(path, path, fill: true));
+        note.UpdatedAt = DateTime.Now;
+        if (_windows.TryGetValue(note.Id, out var window)) window.RefreshFromModel();
+        Save();
+    }
+
+    private void LaunchWindowsRegionCapture()
+    {
+        try
+        {
+            // Open the Snipping Tool application only. Do not invoke ms-screenclip:,
+            // because that URI immediately enters rectangle selection mode.
+            Process.Start(new ProcessStartInfo
+            {
+                FileName = "SnippingTool.exe",
+                UseShellExecute = true
+            });
+        }
+        catch (Exception error)
+        {
+            _activityLog.Write("Error", "RegionCapture", "LaunchFailed", null, "", error.ToString());
+            WpfMessageBox.Show(
+                UiText.T("Windowsの切り取りツールを起動できませんでした。", "Could not start Windows Snipping Tool.") +
+                "\n" + error.Message,
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Warning);
+        }
+    }
+
+    private static NoteBlock CreateQuickMediaBlock(string path, string original, bool fill)
+    {
+        var ext = Path.GetExtension(path).ToLowerInvariant();
+        var type = ext switch
+        {
+            ".png" or ".jpg" or ".jpeg" or ".bmp" or ".gif" or ".webp" => NoteBlockType.Image,
+            ".mp3" or ".wav" or ".flac" or ".m4a" or ".aac" or ".ogg" => NoteBlockType.Audio,
+            ".mp4" or ".mkv" or ".mov" or ".avi" or ".webm" or ".wmv" => NoteBlockType.Video,
+            _ => NoteBlockType.File
+        };
+        return new NoteBlock { Type = type, Source = path, OriginalSource = original, Title = Path.GetFileName(path), MediaFillNote = fill };
     }
 
     private void ShowNotePalette()
@@ -581,7 +825,15 @@ public sealed class AppController : IDisposable
             ActivateNoteFromPalette,
             FlashNoteFromPalette,
             DeleteNoteFromPalette,
-            MoveNoteFromPalette);
+            UpdateNoteLayoutFromPalette,
+            CommitNoteLayoutChangesFromPalette,
+            BringNotesToFrontFromPalette,
+            SendNotesToBackFromPalette,
+            ToggleNotesVisibilityFromPalette,
+            _cloudTransferService,
+            () => _notes.Select(n => n.Id).ToHashSet(),
+            ImportMobileNoteAtAsync,
+            OpenCloudDriveManager);
 
         PlaceWindowAboveTray(window);
         window.Closed += (_, _) =>
@@ -683,7 +935,7 @@ public sealed class AppController : IDisposable
         }
     }
 
-    private void MoveNoteFromPalette(Guid noteId, double left, double top, bool commit)
+    private void UpdateNoteLayoutFromPalette(Guid noteId, double left, double top, double width, double height, bool applyToWindow)
     {
         var note = _notes.FirstOrDefault(n => n.Id == noteId);
         if (note is null)
@@ -693,10 +945,10 @@ public sealed class AppController : IDisposable
 
         note.Left = left;
         note.Top = top;
+        note.Width = width;
+        note.Height = height;
 
-        // ドラッグ中はマップ側だけ軽く動かし、実ウィンドウと保存はDrop確定時だけ行う。
-        // 連続保存で付箋やWebView2が重くなるのを避ける。
-        if (!commit)
+        if (!applyToWindow)
         {
             return;
         }
@@ -705,9 +957,75 @@ public sealed class AppController : IDisposable
         {
             window.Left = left;
             window.Top = top;
+            window.Width = width;
+            window.Height = height;
+        }
+    }
+
+    private void CommitNoteLayoutChangesFromPalette()
+    {
+        Save();
+    }
+
+    private void BringNotesToFrontFromPalette(IReadOnlyCollection<Guid> noteIds)
+    {
+        foreach (var noteId in noteIds)
+        {
+            BringNoteToFront(noteId);
+        }
+    }
+
+    private void SendNotesToBackFromPalette(IReadOnlyCollection<Guid> noteIds)
+    {
+        foreach (var noteId in noteIds)
+        {
+            var note = _notes.FirstOrDefault(n => n.Id == noteId);
+            if (note is null)
+            {
+                continue;
+            }
+
+            ShowNote(note);
+            if (_windows.TryGetValue(noteId, out var window))
+            {
+                window.Topmost = false;
+                note.Topmost = false;
+                window.PlaceBehindNormalWindows();
+            }
         }
 
         Save();
+    }
+
+    private void ToggleNotesVisibilityFromPalette(IReadOnlyCollection<Guid> noteIds)
+    {
+        if (noteIds.Count == 0)
+        {
+            return;
+        }
+
+        var shouldShow = noteIds.Any(id => !_windows.TryGetValue(id, out var window) || !window.IsVisible);
+        foreach (var noteId in noteIds)
+        {
+            var note = _notes.FirstOrDefault(n => n.Id == noteId);
+            if (note is null)
+            {
+                continue;
+            }
+
+            if (shouldShow)
+            {
+                ShowNote(note);
+                if (_windows.TryGetValue(noteId, out var showWindow))
+                {
+                    showWindow.Show();
+                }
+            }
+            else if (_windows.TryGetValue(noteId, out var hideWindow))
+            {
+                hideWindow.Hide();
+            }
+        }
     }
 
     private void ShowNoteMiniPreview(StickyNote note)
@@ -824,6 +1142,451 @@ public sealed class AppController : IDisposable
         window.Topmost = note.Topmost;
     }
 
+    private void OnGlobalPreProcessInput(object? sender, System.Windows.Input.PreProcessInputEventArgs e)
+    {
+        // Sticky Saver now tracks idle time per note. Individual StickyNoteWindow
+        // instances report their own interactions through UserInteracted.
+    }
+
+    private void ToggleStickySaver()
+    {
+        _settings.StickySaverEnabled = !_settings.StickySaverEnabled;
+        _settingsStore.Save(_settings);
+
+        if (!_settings.StickySaverEnabled)
+        {
+            RestoreStickySaverVisibility(resetIdleTimer: false);
+            return;
+        }
+
+        ResetAllStickySaverStates(restoreVisibility: true);
+    }
+
+    private StickySaverNoteState GetStickySaverState(Guid noteId)
+    {
+        if (!_stickySaverStates.TryGetValue(noteId, out var state))
+        {
+            state = new StickySaverNoteState();
+            _stickySaverStates[noteId] = state;
+        }
+
+        return state;
+    }
+
+    private void HandleStickyNoteInteraction(Guid noteId)
+    {
+        if (!_settings.StickySaverEnabled)
+        {
+            return;
+        }
+
+        if (_notes.FirstOrDefault(x => x.Id == noteId)?.StickySaverDisabled == true)
+        {
+            if (_windows.TryGetValue(noteId, out var excludedWindow))
+            {
+                try { excludedWindow.SetStickySaverVisualLevel(1.0); } catch { }
+            }
+            return;
+        }
+
+        var state = GetStickySaverState(noteId);
+        state.LastActivityAt = DateTime.Now;
+        state.Opacity = 1.0;
+        state.Fading = false;
+        state.Dimmed = false;
+
+        if (_windows.TryGetValue(noteId, out var window))
+        {
+            try { window.SetStickySaverVisualLevel(1.0); } catch { }
+        }
+    }
+
+    private void CheckStickySaverIdle()
+    {
+        if (!_settings.StickySaverEnabled)
+        {
+            return;
+        }
+
+        var idle = TimeSpan.FromMinutes(Math.Clamp(_settings.StickySaverIdleMinutes, 1, 1440));
+        var now = DateTime.Now;
+        var anyFading = false;
+
+        foreach (var pair in _windows.ToArray())
+        {
+            var note = _notes.FirstOrDefault(x => x.Id == pair.Key);
+            var state = GetStickySaverState(pair.Key);
+            if (note?.StickySaverDisabled == true)
+            {
+                state.Opacity = 1.0;
+                state.Fading = false;
+                state.Dimmed = false;
+                state.LastActivityAt = now;
+                try { pair.Value.SetStickySaverVisualLevel(1.0); } catch { }
+                continue;
+            }
+
+            if (!state.Fading && !state.Dimmed && now - state.LastActivityAt >= idle)
+            {
+                state.Fading = true;
+                state.Opacity = 1.0;
+            }
+
+            anyFading |= state.Fading;
+        }
+
+        if (anyFading && !_stickySaverFadeTimer.IsEnabled)
+        {
+            _stickySaverFadeTimer.Start();
+        }
+    }
+
+    private void AdvanceStickySaverFade()
+    {
+        if (!_settings.StickySaverEnabled)
+        {
+            _stickySaverFadeTimer.Stop();
+            return;
+        }
+
+        var anyFading = false;
+        foreach (var pair in _windows.ToArray())
+        {
+            var note = _notes.FirstOrDefault(x => x.Id == pair.Key);
+            var state = GetStickySaverState(pair.Key);
+            if (note?.StickySaverDisabled == true)
+            {
+                state.Opacity = 1.0;
+                state.Fading = false;
+                state.Dimmed = false;
+                try { pair.Value.SetStickySaverVisualLevel(1.0); } catch { }
+                continue;
+            }
+
+            if (!state.Fading)
+            {
+                continue;
+            }
+
+            var targetOpacity = Math.Clamp(_settings.StickySaverOpacityPercent, 10, 90) / 100.0;
+            state.Opacity = Math.Max(targetOpacity, Math.Round(state.Opacity - 0.1, 1));
+            try { pair.Value.SetStickySaverVisualLevel(state.Opacity); } catch { }
+
+            if (state.Opacity <= targetOpacity + 0.001)
+            {
+                state.Opacity = targetOpacity;
+                state.Fading = false;
+                state.Dimmed = true;
+            }
+            else
+            {
+                anyFading = true;
+            }
+        }
+
+        if (!anyFading)
+        {
+            _stickySaverFadeTimer.Stop();
+        }
+    }
+
+    private void ResetAllStickySaverStates(bool restoreVisibility)
+    {
+        var now = DateTime.Now;
+        foreach (var pair in _windows.ToArray())
+        {
+            var state = GetStickySaverState(pair.Key);
+            state.LastActivityAt = now;
+            state.Opacity = 1.0;
+            state.Fading = false;
+            state.Dimmed = false;
+            if (restoreVisibility)
+            {
+                try { pair.Value.SetStickySaverVisualLevel(1.0); } catch { }
+            }
+        }
+
+        _stickySaverFadeTimer.Stop();
+    }
+
+    private void RestoreStickySaverVisibility(bool resetIdleTimer)
+    {
+        var now = DateTime.Now;
+        foreach (var pair in _windows.ToArray())
+        {
+            var state = GetStickySaverState(pair.Key);
+            if (resetIdleTimer)
+            {
+                state.LastActivityAt = now;
+            }
+            state.Opacity = 1.0;
+            state.Fading = false;
+            state.Dimmed = false;
+            try { pair.Value.SetStickySaverVisualLevel(1.0); } catch { }
+        }
+
+        _stickySaverFadeTimer.Stop();
+    }
+
+    private void HideAllNotes()
+    {
+        foreach (var window in _windows.Values.ToArray())
+        {
+            try { window.Hide(); } catch { }
+        }
+    }
+
+    private void ArrangeNotesAcrossMonitors()
+    {
+        foreach (var window in _windows.Values)
+        {
+            window.FlushToModel();
+        }
+
+        var screens = WinFormsScreen.AllScreens.ToArray();
+        if (screens.Length == 0 || _notes.Count == 0)
+        {
+            return;
+        }
+
+        // Keep every note on the monitor where its center currently exists.
+        // Arrangement is calculated independently for each monitor and never
+        // redistributes notes to another display.
+        var notesByScreen = screens.ToDictionary(screen => screen.DeviceName, _ => new List<StickyNote>());
+        foreach (var note in _notes)
+        {
+            var centerX = note.Left + Math.Max(1, note.Width) / 2.0;
+            var centerY = note.Top + Math.Max(1, note.Height) / 2.0;
+            var target = screens.FirstOrDefault(screen =>
+            {
+                var topLeft = ScreenPixelsToDips(screen.Bounds.Left, screen.Bounds.Top);
+                var bottomRight = ScreenPixelsToDips(screen.Bounds.Right, screen.Bounds.Bottom);
+                return centerX >= topLeft.X && centerX < bottomRight.X && centerY >= topLeft.Y && centerY < bottomRight.Y;
+            }) ?? WinFormsScreen.PrimaryScreen ?? screens[0];
+
+            notesByScreen[target.DeviceName].Add(note);
+        }
+
+        foreach (var screen in screens)
+        {
+            var notes = notesByScreen[screen.DeviceName];
+            if (notes.Count == 0)
+            {
+                continue;
+            }
+
+            var work = screen.WorkingArea;
+            var topLeft = ScreenPixelsToDips(work.Left, work.Top);
+            var bottomRight = ScreenPixelsToDips(work.Right, work.Bottom);
+            var width = Math.Max(320, bottomRight.X - topLeft.X);
+            var height = Math.Max(240, bottomRight.Y - topLeft.Y);
+            var columns = Math.Max(1, (int)Math.Ceiling(Math.Sqrt(notes.Count * width / height)));
+            var rows = Math.Max(1, (int)Math.Ceiling(notes.Count / (double)columns));
+            var cellWidth = width / columns;
+            var cellHeight = height / rows;
+
+            for (var index = 0; index < notes.Count; index++)
+            {
+                var note = notes[index];
+                var column = index % columns;
+                var row = index / columns;
+                note.Width = Math.Max(180, cellWidth - 14);
+                note.Height = Math.Max(120, cellHeight - 14);
+                note.Left = topLeft.X + column * cellWidth + 7;
+                note.Top = topLeft.Y + row * cellHeight + 7;
+                ShowNote(note);
+                if (_windows.TryGetValue(note.Id, out var window))
+                {
+                    window.Left = note.Left;
+                    window.Top = note.Top;
+                    window.Width = note.Width;
+                    window.Height = note.Height;
+                    window.Show();
+                }
+            }
+        }
+
+        Save();
+    }
+
+    private string GeometryDirectory => Path.Combine(_store.DataDirectory, "GeometryPresets");
+
+    private string QuickGeometryFile => Path.Combine(GeometryDirectory, "_quick.json");
+
+    private void SaveQuickGeometry()
+    {
+        foreach (var window in _windows.Values)
+        {
+            window.FlushToModel();
+        }
+
+        Directory.CreateDirectory(GeometryDirectory);
+        var snapshot = new GeometrySnapshot
+        {
+            SavedAt = DateTime.Now,
+            Name = "Quick",
+            Notes = _notes.Select(n => new GeometryNote
+            {
+                Id = n.Id,
+                Left = n.Left,
+                Top = n.Top,
+                Width = n.Width,
+                Height = n.Height,
+                IsVisible = _windows.TryGetValue(n.Id, out var window) && window.IsVisible
+            }).ToList()
+        };
+        File.WriteAllText(QuickGeometryFile, JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private void SaveQuickGeometryTimestamped()
+    {
+        foreach (var window in _windows.Values)
+        {
+            window.FlushToModel();
+        }
+
+        Directory.CreateDirectory(GeometryDirectory);
+        var savedAt = DateTime.Now;
+        var name = savedAt.ToString("yyyy-MM-dd_HH-mm-ss");
+        var snapshot = new GeometrySnapshot
+        {
+            SavedAt = savedAt,
+            Name = name,
+            Notes = _notes.Select(n => new GeometryNote
+            {
+                Id = n.Id,
+                Left = n.Left,
+                Top = n.Top,
+                Width = n.Width,
+                Height = n.Height,
+                IsVisible = _windows.TryGetValue(n.Id, out var window) && window.IsVisible
+            }).ToList()
+        };
+        File.WriteAllText(Path.Combine(GeometryDirectory, name + ".json"), JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
+        _activityLog.Write("Info", "Geometry", $"クイックジオメトリ保存: {name}");
+    }
+
+    private void LoadQuickGeometry()
+    {
+        if (!File.Exists(QuickGeometryFile))
+        {
+            WpfMessageBox.Show(
+                UiText.T("クイック保存された位置がありません。", "No quick-saved geometry is available."),
+                "MvSticky",
+                System.Windows.MessageBoxButton.OK,
+                System.Windows.MessageBoxImage.Information);
+            return;
+        }
+
+        LoadGeometryPreset(QuickGeometryFile);
+    }
+
+
+    private void LoadLatestGeometryPreset()
+    {
+        try
+        {
+            if (!Directory.Exists(GeometryDirectory))
+            {
+                ShowNoSavedGeometryMessage();
+                return;
+            }
+
+            var latest = Directory.GetFiles(GeometryDirectory, "*.json")
+                .Where(file => !string.Equals(Path.GetFileName(file), Path.GetFileName(QuickGeometryFile), StringComparison.OrdinalIgnoreCase))
+                .OrderByDescending(File.GetLastWriteTimeUtc)
+                .FirstOrDefault();
+
+            if (latest is null)
+            {
+                ShowNoSavedGeometryMessage();
+                return;
+            }
+
+            LoadGeometryPreset(latest);
+        }
+        catch (Exception ex)
+        {
+            WpfMessageBox.Show(
+                UiText.T($"最新のジオメトリを呼び出せませんでした。\n{ex.Message}", $"Could not load the latest geometry.\n{ex.Message}"),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Warning);
+        }
+    }
+
+    private static void ShowNoSavedGeometryMessage()
+    {
+        WpfMessageBox.Show(
+            UiText.T("保存されたジオメトリがありません。", "No saved geometry is available."),
+            "MvSticky",
+            WpfMessageBoxButton.OK,
+            WpfMessageBoxImage.Information);
+    }
+
+    private void SaveGeometryPreset()
+    {
+        foreach (var window in _windows.Values) window.FlushToModel();
+        var defaultName = DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss");
+        var name = PromptForGeometryName(defaultName);
+        if (name is null) return;
+        var safeName = string.Concat(name.Trim().Select(ch => Path.GetInvalidFileNameChars().Contains(ch) ? '_' : ch));
+        if (string.IsNullOrWhiteSpace(safeName)) safeName = defaultName;
+        Directory.CreateDirectory(GeometryDirectory);
+        var snapshot = new GeometrySnapshot
+        {
+            SavedAt = DateTime.Now,
+            Name = safeName,
+            Notes = _notes.Select(n => new GeometryNote { Id = n.Id, Left = n.Left, Top = n.Top, Width = n.Width, Height = n.Height, IsVisible = _windows.TryGetValue(n.Id, out var w) && w.IsVisible }).ToList()
+        };
+        File.WriteAllText(Path.Combine(GeometryDirectory, safeName + ".json"), JsonSerializer.Serialize(snapshot, new JsonSerializerOptions { WriteIndented = true }));
+    }
+
+    private static string? PromptForGeometryName(string defaultName)
+    {
+        using var form = new System.Windows.Forms.Form { Text = UiText.T("ジオメトリ保存", "Save geometry"), Width = 420, Height = 150, StartPosition = System.Windows.Forms.FormStartPosition.CenterScreen, FormBorderStyle = System.Windows.Forms.FormBorderStyle.FixedDialog, MaximizeBox = false, MinimizeBox = false, BackColor = DrawingColor.FromArgb(28,28,32), ForeColor = DrawingColor.White };
+        var label = new System.Windows.Forms.Label { Text = UiText.T("保存名（日付時刻を変更できます）", "Preset name"), Left = 14, Top = 14, Width = 360 };
+        var box = new System.Windows.Forms.TextBox { Text = defaultName, Left = 14, Top = 40, Width = 370 };
+        var ok = new System.Windows.Forms.Button { Text = "OK", Left = 224, Top = 72, Width = 76, DialogResult = System.Windows.Forms.DialogResult.OK };
+        var cancel = new System.Windows.Forms.Button { Text = UiText.T("キャンセル", "Cancel"), Left = 308, Top = 72, Width = 76, DialogResult = System.Windows.Forms.DialogResult.Cancel };
+        form.Controls.AddRange(new System.Windows.Forms.Control[] { label, box, ok, cancel }); form.AcceptButton = ok; form.CancelButton = cancel;
+        return form.ShowDialog() == System.Windows.Forms.DialogResult.OK ? box.Text : null;
+    }
+
+    private void PopulateGeometryLoadMenu(System.Windows.Forms.ToolStripMenuItem menu)
+    {
+        menu.DropDownItems.Clear();
+        if (!Directory.Exists(GeometryDirectory)) { var empty = menu.DropDownItems.Add(UiText.T("保存データなし", "No saved geometry")); empty.Enabled = false; return; }
+        var files = Directory.GetFiles(GeometryDirectory, "*.json").OrderByDescending(File.GetLastWriteTime).ToArray();
+        if (files.Length == 0) { var empty = menu.DropDownItems.Add(UiText.T("保存データなし", "No saved geometry")); empty.Enabled = false; return; }
+        foreach (var file in files)
+        {
+            var label = Path.GetFileNameWithoutExtension(file);
+            menu.DropDownItems.Add(label, null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => LoadGeometryPreset(file)));
+        }
+    }
+
+    private void LoadGeometryPreset(string file)
+    {
+        try
+        {
+            var snapshot = JsonSerializer.Deserialize<GeometrySnapshot>(File.ReadAllText(file));
+            if (snapshot is null) return;
+            foreach (var saved in snapshot.Notes)
+            {
+                var note = _notes.FirstOrDefault(n => n.Id == saved.Id); if (note is null) continue;
+                note.Left = saved.Left; note.Top = saved.Top; note.Width = saved.Width; note.Height = saved.Height;
+                if (saved.IsVisible) ShowNote(note); else if (_windows.TryGetValue(note.Id, out var hidden)) hidden.Hide();
+                if (_windows.TryGetValue(note.Id, out var window)) { window.Left = note.Left; window.Top = note.Top; window.Width = note.Width; window.Height = note.Height; }
+            }
+            Save();
+        }
+        catch (Exception ex) { WpfMessageBox.Show(UiText.T($"ジオメトリを呼び出せませんでした。\n{ex.Message}", $"Could not load geometry.\n{ex.Message}"), "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning); }
+    }
+
+    private sealed class GeometrySnapshot { public string Name { get; set; } = string.Empty; public DateTime SavedAt { get; set; } public List<GeometryNote> Notes { get; set; } = new(); }
+    private sealed class GeometryNote { public Guid Id { get; set; } public double Left { get; set; } public double Top { get; set; } public double Width { get; set; } public double Height { get; set; } public bool IsVisible { get; set; } }
+
     private void MoveAllNotesToPrimaryMonitor()
     {
         var screen = WinFormsScreen.PrimaryScreen;
@@ -927,7 +1690,7 @@ public sealed class AppController : IDisposable
 
     private void OpenSettings()
     {
-        var window = new SettingsWindow(_settings);
+        var window = new SettingsWindow(_settings, _cloudTransferService, () => _settingsStore.Save(_settings));
         PlaceWindowAboveTray(window);
         var owner = WpfApplication.Current.Windows.OfType<WpfWindow>().FirstOrDefault(w => w.IsVisible && w is not SettingsWindow);
         if (owner is not null)
@@ -938,6 +1701,7 @@ public sealed class AppController : IDisposable
         if (window.ShowDialog() == true)
         {
             _settingsStore.Save(_settings);
+            ResetAllStickySaverStates(restoreVisibility: true);
         }
     }
 
@@ -1026,6 +1790,7 @@ public sealed class AppController : IDisposable
         }
         if (loaded.Count == 0 && createWelcomeNote)
         {
+            var welcomeName = GetTrayTooltipText().Replace(" Ver ", " v", StringComparison.Ordinal);
             var first = new StickyNote
             {
                 Left = 120,
@@ -1036,7 +1801,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
-                Text = UiText.T("MvSticky v0.3.24\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", "MvSticky v0.3.24\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
+                Text = UiText.T($"{welcomeName}\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", $"{welcomeName}\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
             loaded.Add(first);
@@ -1047,6 +1812,228 @@ public sealed class AppController : IDisposable
             ApplyMissingDefaults(note);
             _notes.Add(note);
             ShowNote(note);
+        }
+    }
+
+    private void ToggleDesktopNoteSelection(Guid noteId)
+    {
+        if (_desktopSelectedNoteIds.Contains(noteId))
+        {
+            _desktopSelectedNoteIds.Remove(noteId);
+            if (_desktopPrimarySelectedNoteId == noteId)
+            {
+                _desktopPrimarySelectedNoteId = _desktopSelectedNoteIds.Count > 0 ? _desktopSelectedNoteIds.First() : null;
+            }
+        }
+        else
+        {
+            _desktopSelectedNoteIds.Add(noteId);
+            _desktopPrimarySelectedNoteId = noteId;
+        }
+
+        UpdateDesktopSelectionVisuals();
+    }
+
+    private void ClearDesktopNoteSelection()
+    {
+        if (_desktopSelectedNoteIds.Count == 0)
+        {
+            return;
+        }
+
+        _desktopSelectedNoteIds.Clear();
+        _desktopPrimarySelectedNoteId = null;
+        UpdateDesktopSelectionVisuals();
+    }
+
+    private void UpdateDesktopSelectionVisuals()
+    {
+        foreach (var pair in _windows)
+        {
+            pair.Value.SetDesktopMultiSelection(_desktopSelectedNoteIds.Contains(pair.Key));
+        }
+    }
+
+    private void BeginDesktopGroupDrag(Guid leaderId)
+    {
+        if (!_desktopSelectedNoteIds.Contains(leaderId) || _desktopSelectedNoteIds.Count <= 1)
+        {
+            _desktopGroupDragLeaderId = null;
+            _desktopGroupDragStartPositions.Clear();
+            return;
+        }
+
+        _desktopGroupDragLeaderId = leaderId;
+        _desktopGroupDragStartPositions.Clear();
+        foreach (var id in _desktopSelectedNoteIds)
+        {
+            if (_windows.TryGetValue(id, out var window))
+            {
+                _desktopGroupDragStartPositions[id] = (window.Left, window.Top);
+            }
+        }
+    }
+
+    private void HandleDesktopGroupDragLocationChanged(Guid noteId)
+    {
+        if (_applyingDesktopGroupDrag || _desktopGroupDragLeaderId != noteId || !_desktopGroupDragStartPositions.TryGetValue(noteId, out var leaderStart))
+        {
+            return;
+        }
+
+        if (!_windows.TryGetValue(noteId, out var leaderWindow))
+        {
+            return;
+        }
+
+        var dx = leaderWindow.Left - leaderStart.Left;
+        var dy = leaderWindow.Top - leaderStart.Top;
+        _applyingDesktopGroupDrag = true;
+        try
+        {
+            foreach (var pair in _desktopGroupDragStartPositions)
+            {
+                if (pair.Key == noteId || !_windows.TryGetValue(pair.Key, out var window))
+                {
+                    continue;
+                }
+
+                window.Left = pair.Value.Left + dx;
+                window.Top = pair.Value.Top + dy;
+            }
+        }
+        finally
+        {
+            _applyingDesktopGroupDrag = false;
+        }
+    }
+
+    private void EndDesktopGroupDrag(Guid leaderId)
+    {
+        if (_desktopGroupDragLeaderId != leaderId)
+        {
+            return;
+        }
+
+        foreach (var id in _desktopSelectedNoteIds)
+        {
+            if (_windows.TryGetValue(id, out var window))
+            {
+                window.FlushToModel();
+            }
+        }
+
+        _desktopGroupDragLeaderId = null;
+        _desktopGroupDragStartPositions.Clear();
+        Save();
+    }
+
+    private void ExecuteDesktopSelectedNotesCommand(string command)
+    {
+        var selected = _notes.Where(n => _desktopSelectedNoteIds.Contains(n.Id)).ToList();
+        if (selected.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var note in selected)
+        {
+            if (_windows.TryGetValue(note.Id, out var window))
+            {
+                window.FlushToModel();
+            }
+        }
+
+        var primary = _desktopPrimarySelectedNoteId is not null
+            ? selected.FirstOrDefault(n => n.Id == _desktopPrimarySelectedNoteId.Value) ?? selected[0]
+            : selected[0];
+
+        switch (command)
+        {
+            case "AlignTop":
+            {
+                var value = selected.Min(n => n.Top);
+                foreach (var note in selected) note.Top = value;
+                break;
+            }
+            case "AlignLeft":
+            {
+                var value = selected.Min(n => n.Left);
+                foreach (var note in selected) note.Left = value;
+                break;
+            }
+            case "AlignRight":
+            {
+                var value = selected.Max(n => n.Left + n.Width);
+                foreach (var note in selected) note.Left = value - note.Width;
+                break;
+            }
+            case "AlignBottom":
+            {
+                var value = selected.Max(n => n.Top + n.Height);
+                foreach (var note in selected) note.Top = value - note.Height;
+                break;
+            }
+            case "MatchWidth":
+                foreach (var note in selected) note.Width = primary.Width;
+                break;
+            case "MatchHeight":
+                foreach (var note in selected) note.Height = primary.Height;
+                break;
+            case "Distribute":
+                DistributeDesktopSelectedNotes(selected);
+                break;
+            default:
+                return;
+        }
+
+        foreach (var note in selected)
+        {
+            if (_windows.TryGetValue(note.Id, out var window))
+            {
+                window.Left = note.Left;
+                window.Top = note.Top;
+                window.Width = note.Width;
+                window.Height = note.Height;
+            }
+        }
+
+        Save();
+        UpdateDesktopSelectionVisuals();
+    }
+
+    private static void DistributeDesktopSelectedNotes(IReadOnlyList<StickyNote> selected)
+    {
+        if (selected.Count < 3)
+        {
+            return;
+        }
+
+        var minLeft = selected.Min(n => n.Left);
+        var maxRight = selected.Max(n => n.Left + n.Width);
+        var minTop = selected.Min(n => n.Top);
+        var maxBottom = selected.Max(n => n.Top + n.Height);
+        if (maxRight - minLeft >= maxBottom - minTop)
+        {
+            var ordered = selected.OrderBy(n => n.Left).ToList();
+            var firstCenter = ordered[0].Left + ordered[0].Width / 2.0;
+            var lastCenter = ordered[^1].Left + ordered[^1].Width / 2.0;
+            var step = (lastCenter - firstCenter) / (ordered.Count - 1);
+            for (var i = 1; i < ordered.Count - 1; i++)
+            {
+                ordered[i].Left = firstCenter + step * i - ordered[i].Width / 2.0;
+            }
+        }
+        else
+        {
+            var ordered = selected.OrderBy(n => n.Top).ToList();
+            var firstCenter = ordered[0].Top + ordered[0].Height / 2.0;
+            var lastCenter = ordered[^1].Top + ordered[^1].Height / 2.0;
+            var step = (lastCenter - firstCenter) / (ordered.Count - 1);
+            for (var i = 1; i < ordered.Count - 1; i++)
+            {
+                ordered[i].Top = firstCenter + step * i - ordered[i].Height / 2.0;
+            }
         }
     }
 
@@ -1062,18 +2049,467 @@ public sealed class AppController : IDisposable
         var window = new StickyNoteWindow(note);
         window.NoteChanged += (_, _) => RequestSave();
         window.NoteDeleteRequested += (_, _) => DeleteNote(note.Id);
+        window.NoteDuplicateRequested += (_, _) => DuplicateNote(note);
+        window.CloudSyncChanged += (_, _) =>
+        {
+            RequestSave();
+            if (note.CloudSyncEnabled)
+            {
+                _cloudBackgroundSync.EnqueueUpload(note, "CloudチェックON");
+            }
+            else
+            {
+                _cloudBackgroundSync.EnqueueDelete(note, TimeSpan.FromSeconds(30), "CloudチェックOFF");
+            }
+        };
         window.BrowserImageCopyRequested += (_, e) => CreateNoteFromBrowserCapture(e);
+        window.UserInteracted += (_, _) => HandleStickyNoteInteraction(note.Id);
+        window.DesktopSelectionToggleRequested += (_, _) => ToggleDesktopNoteSelection(note.Id);
+        window.DesktopSelectionClearRequested += (_, _) => ClearDesktopNoteSelection();
+        window.DesktopGroupDragStarted += (_, _) => BeginDesktopGroupDrag(note.Id);
+        window.DesktopGroupDragCompleted += (_, _) => EndDesktopGroupDrag(note.Id);
+        window.SelectedNotesCountProvider = () => _desktopSelectedNoteIds.Count;
+        window.SelectedNotesCommandRequested += command => ExecuteDesktopSelectedNotesCommand(command);
+        window.LocationChanged += (_, _) => HandleDesktopGroupDragLocationChanged(note.Id);
         window.Closed += (_, _) =>
         {
             _windows.Remove(note.Id);
+            _stickySaverStates.Remove(note.Id);
+            _desktopSelectedNoteIds.Remove(note.Id);
+            if (_desktopPrimarySelectedNoteId == note.Id)
+            {
+                _desktopPrimarySelectedNoteId = _desktopSelectedNoteIds.Count > 0 ? _desktopSelectedNoteIds.First() : null;
+            }
             if (!_isExiting)
             {
                 Save();
             }
         };
         _windows[note.Id] = window;
+        var saverState = GetStickySaverState(note.Id);
+        saverState.LastActivityAt = DateTime.Now;
+        saverState.Opacity = 1.0;
+        saverState.Fading = false;
+        saverState.Dimmed = false;
         window.Show();
+        window.SetStickySaverVisualLevel(1.0);
         window.PlaceBehindNormalWindows();
+    }
+
+    private void OpenCloudConnectionManager()
+    {
+        if (_cloudConnectionManagerWindow is null)
+        {
+            _cloudConnectionManagerWindow = new CloudConnectionManagerWindow(_cloudTransferService);
+            _cloudConnectionManagerWindow.Closing += (_, e) =>
+            {
+                if (_isExiting) return;
+                e.Cancel = true;
+                _cloudConnectionManagerWindow.Hide();
+            };
+        }
+        _cloudConnectionManagerWindow.Show();
+        if (_cloudConnectionManagerWindow.WindowState == System.Windows.WindowState.Minimized)
+            _cloudConnectionManagerWindow.WindowState = System.Windows.WindowState.Normal;
+        _cloudConnectionManagerWindow.Activate();
+    }
+
+    private void OpenCloudDriveManager()
+    {
+        if (_cloudDriveManagerWindow is null)
+        {
+            _cloudDriveManagerWindow = new CloudDriveManagerWindow(
+                _cloudTransferService,
+                ResyncManagedNoteAsync,
+                ForceResyncManagedNoteAsync,
+                DeleteManagedNoteAsync,
+                GetLocalManagedNotes,
+                ShowManagedLocalNote);
+            _cloudDriveManagerWindow.Closing += (_, e) =>
+            {
+                if (_isExiting) return;
+                e.Cancel = true;
+                _cloudDriveManagerWindow.Hide();
+            };
+        }
+        _cloudDriveManagerWindow.Show();
+        if (_cloudDriveManagerWindow.WindowState == System.Windows.WindowState.Minimized)
+            _cloudDriveManagerWindow.WindowState = System.Windows.WindowState.Normal;
+        _cloudDriveManagerWindow.Activate();
+    }
+
+
+    private bool ShowManagedLocalNote(Guid noteId)
+    {
+        var note = _notes.FirstOrDefault(n => n.Id == noteId);
+        if (note is null) return false;
+        ShowNote(note);
+        if (_windows.TryGetValue(noteId, out var window))
+        {
+            if (window.WindowState == System.Windows.WindowState.Minimized) window.WindowState = System.Windows.WindowState.Normal;
+            window.Show();
+            window.Activate();
+            window.FlashPaletteHighlight(4);
+        }
+        return true;
+    }
+
+    private void OpenNewMobileNotes()
+    {
+        var window = new MvSticky.Windows.NewMobileNotesWindow(
+            _cloudTransferService,
+            () => _notes.Select(n => n.Id).ToHashSet(),
+            ImportMobileNoteAtAsync);
+        window.Show();
+    }
+
+    private async Task<bool> ImportMobileNoteAtAsync(CloudNoteDocument document, int screenX, int screenY)
+    {
+        if (_notes.Any(n => n.Id == document.NoteId)) return false;
+        var dip = ScreenPixelsToDips(screenX, screenY);
+        // スマホ付箋の保存時サイズはPCデスクトップの新規付箋サイズとは別物なので引き継がない。
+        // PCへ取り込むときは、現在の「新規付箋」既定サイズで生成する。
+        var width = Math.Clamp(SafeNoteWidth(), 220, 1000);
+        var height = Math.Clamp(SafeNoteHeight(), 160, 780);
+        var pos = ClampToVirtualDesktop(dip.X - width / 2, dip.Y - 28, width, height);
+        var note = new StickyNote
+        {
+            Id = document.NoteId,
+            CreatedAt = document.CreatedAt == default ? DateTime.Now : document.CreatedAt.ToLocalTime(),
+            UpdatedAt = document.UpdatedAt == default ? DateTime.Now : document.UpdatedAt.ToLocalTime(),
+            Left = pos.X, Top = pos.Y, Width = width, Height = height,
+            TitleText = document.Title ?? string.Empty,
+            Text = document.Text ?? string.Empty,
+            Color = string.IsNullOrWhiteSpace(document.Color) ? GetNextPastelColor() : document.Color,
+            FontFamily = SafeFontFamily(document.FontFamily),
+            FontSize = document.FontSize > 0 ? document.FontSize : SafeFontSize(_settings.DefaultFontSize),
+            FontColor = string.IsNullOrWhiteSpace(document.FontColor) ? SafeFontColor(_settings.DefaultFontColor) : document.FontColor,
+            TitleFontSize = document.TitleFontSize, TitleFontColor = document.TitleFontColor ?? string.Empty,
+            CardFontSize = document.CardFontSize, CardFontColor = document.CardFontColor ?? string.Empty,
+            TimestampFontSize = document.TimestampFontSize > 0 ? document.TimestampFontSize : 9,
+            TimestampFontColor = document.TimestampFontColor ?? string.Empty,
+            PanelOpacity = Math.Clamp(document.Opacity <= 0 ? 1 : document.Opacity, .2, 1), Topmost = document.Topmost, IsEditMode = false,
+            IsUserSized = false,
+            // Drive由来の付箋なので、PCへ配置した直後から同期チェックONで管理対象にする。
+            CloudSyncEnabled = true, CloudSyncState = "Completed",
+            CloudLastSyncedAtUtc = document.TransferredAtUtc == default ? DateTime.UtcNow : document.TransferredAtUtc, CloudFileExists = true
+        };
+
+        var mediaDirectory = Path.Combine(MediaStorageService.MediaCopiesDirectory, "Mobile", document.NoteId.ToString("D"));
+        Directory.CreateDirectory(mediaDirectory);
+        var mediaByBlock = document.Media
+            .Where(m => m.BlockId != Guid.Empty && m.Category is not "Thumbnail" and not "TagImage" and not "Preview" and not "Subtitle")
+            .GroupBy(m => m.BlockId)
+            .ToDictionary(g => g.Key, g => g.First());
+
+        foreach (var block in document.Blocks)
+        {
+            if (!Enum.TryParse<NoteBlockType>(block.Type, true, out var type)) continue;
+            var source = block.Source ?? string.Empty;
+            if (mediaByBlock.TryGetValue(block.Id, out var media))
+            {
+                try
+                {
+                    var bytes = await _cloudTransferService.GetManagedMediaAsync(document.NoteId, media.RelativePath, CancellationToken.None);
+                    if (bytes is { Length: > 0 })
+                    {
+                        var safeName = Path.GetFileName(media.RelativePath);
+                        if (string.IsNullOrWhiteSpace(safeName)) safeName = block.Id.ToString("N");
+                        var localPath = Path.Combine(mediaDirectory, safeName);
+                        await File.WriteAllBytesAsync(localPath, bytes);
+                        source = localPath;
+                    }
+                }
+                catch
+                {
+                    // A missing attachment must not prevent the text/title note from being imported.
+                }
+            }
+
+            if (type == NoteBlockType.Url)
+            {
+                if (!Uri.TryCreate(source, UriKind.Absolute, out _)) continue;
+            }
+            else if (string.IsNullOrWhiteSpace(source) || (!File.Exists(source) && !Uri.TryCreate(source, UriKind.Absolute, out _)))
+            {
+                continue;
+            }
+
+            note.Blocks.Add(new NoteBlock
+            {
+                Id = block.Id == Guid.Empty ? Guid.NewGuid() : block.Id, Type = type, Source = source, OriginalSource = source,
+                Title = block.Title ?? string.Empty, BrowserInlineMode = block.BrowserInlineMode, BrowserThumbnailMode = block.BrowserThumbnailMode,
+                MediaWidth = block.MediaWidth, MediaHeight = block.MediaHeight, MediaFillNote = block.MediaFillNote
+            });
+        }
+        foreach (var overlay in document.OverlayItems ?? Array.Empty<CloudOverlayItem>())
+        {
+            var imagePath = overlay.ImagePath ?? string.Empty;
+            if (string.Equals(overlay.Kind, "Image", StringComparison.OrdinalIgnoreCase))
+            {
+                var media = document.Media.FirstOrDefault(m => m.BlockId == overlay.Id && m.Category == "OverlayImage");
+                if (media is not null)
+                {
+                    try
+                    {
+                        var bytes = await _cloudTransferService.GetManagedMediaAsync(document.NoteId, media.RelativePath, CancellationToken.None);
+                        if (bytes is { Length: > 0 })
+                        {
+                            var safeName = Path.GetFileName(media.RelativePath);
+                            var localPath = Path.Combine(mediaDirectory, string.IsNullOrWhiteSpace(safeName) ? $"overlay-{overlay.Id:N}.png" : safeName);
+                            await File.WriteAllBytesAsync(localPath, bytes);
+                            imagePath = localPath;
+                        }
+                    }
+                    catch { }
+                }
+            }
+            note.OverlayItems.Add(new NoteOverlayItem
+            {
+                Id = overlay.Id == Guid.Empty ? Guid.NewGuid() : overlay.Id,
+                Kind = overlay.Kind ?? "Rectangle",
+                X = overlay.X, Y = overlay.Y, Width = overlay.Width, Height = overlay.Height,
+                StrokeColor = overlay.StrokeColor ?? "#FFFF6A00", StrokeThickness = overlay.StrokeThickness,
+                ImagePath = imagePath, Opacity = overlay.Opacity <= 0 ? 1 : overlay.Opacity,
+                Text = overlay.Text ?? string.Empty, TextFontFamily = overlay.TextFontFamily ?? "Yu Gothic UI", TextFontSize = overlay.TextFontSize <= 0 ? 18 : overlay.TextFontSize,
+                FlipHorizontal = overlay.FlipHorizontal, FlipVertical = overlay.FlipVertical,
+                ContentDisplayMode = overlay.VisibilityMode switch { "text-only" => "TextOnly", "shape-only" => "ShapeOnly", _ => overlay.VisibilityMode ?? "Both" },
+                Points = overlay.Points.Select(p => new NoteOverlayPoint { X = p.X, Y = p.Y }).ToList()
+            });
+        }
+        ApplyMissingDefaults(note);
+        _notes.Add(note);
+        ShowNote(note);
+        Save();
+        return true;
+    }
+
+    private IReadOnlyList<CloudManagedNoteInfo> GetLocalManagedNotes()
+    {
+        return _notes.Where(n => n.CloudSyncEnabled || n.CloudSyncState is "Queued" or "Transferring")
+            .Select(n => new CloudManagedNoteInfo
+            {
+                NoteId = n.Id,
+                Title = n.TitleText ?? string.Empty,
+                UpdatedAt = n.UpdatedAt,
+                TransferredAtUtc = n.CloudLastSyncedAtUtc ?? DateTime.MinValue,
+                ApplicationVersion = string.Empty,
+                Media = Array.Empty<CloudMediaReference>(),
+                SyncStatus = _cloudTransfersInProgress.Contains(n.Id) || n.CloudSyncState == "Transferring" ? "Syncing" : n.CloudFileExists ? "Synced" : "Pending"
+            }).ToList();
+    }
+
+    private Task<bool> ResyncManagedNoteAsync(Guid noteId, IProgress<CloudTransferProgress> externalProgress)
+        => ResyncManagedNoteCoreAsync(noteId, externalProgress, false, "管理画面・再同期");
+
+    private Task<bool> ForceResyncManagedNoteAsync(Guid noteId, IProgress<CloudTransferProgress> externalProgress)
+        => ResyncManagedNoteCoreAsync(noteId, externalProgress, true, "管理画面・強制転送");
+
+    private async Task<bool> ResyncManagedNoteCoreAsync(Guid noteId, IProgress<CloudTransferProgress> externalProgress, bool force, string origin)
+    {
+        if (_cloudTransfersInProgress.Contains(noteId)) return false;
+        var note = _notes.FirstOrDefault(n => n.Id == noteId);
+        if (note is null) throw new InvalidOperationException(UiText.T("ローカル付箋が見つかりません。", "The local note was not found."));
+        new ActivityLogService().Write("Info", "CloudTransfer", "Request", noteId, "", $"Origin={origin}; NoteId={noteId:D}; Force={force}");
+        _cloudTransfersInProgress.Add(noteId);
+        try
+        {
+            _windows.TryGetValue(noteId, out var noteWindow);
+            noteWindow?.FlushToModel();
+            SaveNow();
+            var preparation = _cloudTransferCoordinator.Prepare(note, _settings, noteWindow);
+            if (!preparation.IsWithinLimit) throw new InvalidOperationException(UiText.T("転送上限を超えています。", "The transfer exceeds the configured size limit."));
+            if (!force && await IsDriveNoteCurrentAsync(note, preparation.Package, CancellationToken.None))
+            {
+                externalProgress.Report(new CloudTransferProgress { Stage = "変更なし", Percent = 100, CurrentFileName = note.TitleText ?? string.Empty });
+                new ActivityLogService().Write("Info", "CloudTransfer", "SkippedUnchanged", noteId, "", $"Origin={origin}; NoteId={noteId:D}; fileId/modifiedTime/checksum unchanged");
+                note.CloudSyncState = "Completed";
+                note.CloudSyncProgressPercent = 100;
+                note.CloudFileExists = true;
+                return true;
+            }
+            var progress = new Progress<CloudTransferProgress>(p =>
+            {
+                externalProgress.Report(p);
+                note.CloudSyncState = p.Stage.Contains("完了", StringComparison.Ordinal) ? "Completed" : "Transferring";
+                note.CloudSyncProgressPercent = p.Percent;
+                noteWindow?.UpdateCloudSyncProgress(note.CloudSyncState, p.Percent);
+            });
+            var result = await _cloudTransferService.TransferNoteAsync(preparation.Package, progress, CancellationToken.None);
+            if (!result.Success) throw new InvalidOperationException(result.ErrorMessage);
+            note.CloudSyncEnabled = true;
+            note.CloudSyncState = "Completed";
+            note.CloudSyncProgressPercent = 100;
+            note.CloudLastSyncedAtUtc = DateTime.UtcNow;
+            note.CloudFileExists = true;
+            note.CloudLastError = string.Empty;
+            if (!_settings.CloudTransferredNoteIds.Contains(noteId)) _settings.CloudTransferredNoteIds.Add(noteId);
+            _settingsStore.Save(_settings);
+            RequestSave();
+            return true;
+        }
+        finally { _cloudTransfersInProgress.Remove(noteId); }
+    }
+
+    private async Task<bool> IsDriveNoteCurrentAsync(StickyNote note, CloudTransferPackage package, CancellationToken cancellationToken)
+    {
+        var remote = (await _cloudTransferService.ListManagedNotesAsync(cancellationToken)).FirstOrDefault(x => x.NoteId == note.Id);
+        if (remote is null || !remote.NoteJsonExists || remote.UpdatedAt < note.UpdatedAt.ToUniversalTime()) return false;
+        var expectedPreview = package.Previews.FirstOrDefault()?.Sha256;
+        if (!string.IsNullOrWhiteSpace(expectedPreview) && remote.Preview is not null
+            && !package.Previews.Any(x => string.Equals(x.Sha256, remote.Preview.SmallSha256, StringComparison.OrdinalIgnoreCase)
+                                      || string.Equals(x.Sha256, remote.Preview.LargeSha256, StringComparison.OrdinalIgnoreCase))) return false;
+        var remoteMedia = remote.ManagedMedia.Where(x => !x.IsPreview).ToDictionary(x => x.RelativePath, StringComparer.OrdinalIgnoreCase);
+        foreach (var item in package.Media)
+        {
+            if (!remoteMedia.TryGetValue(item.RelativePath, out var meta) || !meta.ExistsOnDrive || meta.SizeBytes != item.SizeBytes) return false;
+            if (!string.IsNullOrWhiteSpace(meta.Md5Checksum))
+            {
+                byte[] bytes = item.HasInlineBytes ? item.Bytes : await File.ReadAllBytesAsync(item.LocalPath, cancellationToken);
+                var md5 = Convert.ToHexString(System.Security.Cryptography.MD5.HashData(bytes)).ToLowerInvariant();
+                if (!string.Equals(md5, meta.Md5Checksum, StringComparison.OrdinalIgnoreCase)) return false;
+            }
+        }
+        return remoteMedia.Count == package.Media.Count;
+    }
+
+    private async Task<bool> DeleteManagedNoteAsync(Guid noteId, IProgress<CloudTransferProgress> progress)
+    {
+        var result = await _cloudTransferService.DeleteManagedNoteAsync(noteId, progress, CancellationToken.None);
+        if (!result.Success) throw new InvalidOperationException(result.ErrorMessage);
+        _settings.CloudTransferredNoteIds.Remove(noteId);
+        _settingsStore.Save(_settings);
+        var note = _notes.FirstOrDefault(n => n.Id == noteId);
+        if (note is not null)
+        {
+            note.CloudSyncEnabled = false;
+            note.CloudSyncState = "Disabled";
+            note.CloudSyncProgressPercent = 0;
+            note.CloudLastSyncedAtUtc = null;
+            note.CloudFileExists = false;
+            note.CloudLastError = string.Empty;
+            if (_windows.TryGetValue(noteId, out var window)) window.UpdateCloudSyncProgress("Disabled", 0);
+            RequestSave();
+        }
+        return true;
+    }
+
+    private async System.Threading.Tasks.Task TransferNoteToCloudAsync(Guid noteId)
+    {
+        if (!GoogleOAuthConfiguration.IsOfficialCloudBuild)
+        {
+            WpfMessageBox.Show(UiText.T(
+                "このビルドではCloud転送を利用できません。\nGoogle Drive連携を含む公式Release版をご利用ください。\n\nエラーコード: CLOUD_GOOGLE_NOT_INCLUDED",
+                "Cloud transfer is not available in this build.\nPlease use the official GitHub Release that includes Google Drive integration.\n\nError code: CLOUD_GOOGLE_NOT_INCLUDED"),
+                "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Information);
+            return;
+        }
+
+        if (_cloudTransfersInProgress.Contains(noteId))
+        {
+            WpfMessageBox.Show(UiText.T("この付箋はCloudへ転送中です。", "This note is already being sent to Cloud."), "MvSticky");
+            return;
+        }
+
+        if (!_windows.TryGetValue(noteId, out var window)) return;
+        var note = _notes.FirstOrDefault(n => n.Id == noteId);
+        if (note is null) return;
+
+        if (!_settings.CloudTransferEnabled)
+        {
+            var enable = WpfMessageBox.Show(UiText.T(
+                "Cloud転送が無効です。有効にしてこの付箋を転送しますか？",
+                "Cloud transfer is disabled. Enable it and send this note?"),
+                "MvSticky", WpfMessageBoxButton.YesNo, WpfMessageBoxImage.Question);
+            if (enable != WpfMessageBoxResult.Yes) return;
+            _settings.CloudTransferEnabled = true;
+            _settingsStore.Save(_settings);
+        }
+
+        _cloudTransfersInProgress.Add(noteId);
+        try
+        {
+            // Cloud転送より先にローカルモデルと通常保存を確定する。
+            window.FlushToModel();
+            SaveNow();
+            if (_store.IsSavingBlocked || _saveDirty)
+                throw new InvalidOperationException(UiText.T("ローカル保存が停止中のためCloud転送できません。", "Cloud transfer is unavailable while local saving is blocked."));
+
+            _trayIcon.ShowBalloonTip(1200, "MvSticky", UiText.T("転送サイズを確認中", "Checking transfer size"), System.Windows.Forms.ToolTipIcon.Info);
+            var preparation = _cloudTransferCoordinator.Prepare(note, _settings, window);
+            var package = preparation.Package;
+            var limitMb = preparation.LimitMb;
+            if (!preparation.IsWithinLimit)
+            {
+                var sizeMb = package.TotalBytes / (1024d * 1024d);
+                WpfMessageBox.Show(UiText.T(
+                    $"この付箋の転送予定サイズは {sizeMb:0.0} MBです。\n設定上限の{limitMb} MBを超えているため、Cloudへ転送しませんでした。\nローカルデータは保存されています。",
+                    $"This note is expected to use {sizeMb:0.0} MB.\nIt exceeds the {limitMb} MB limit, so nothing was sent to Cloud.\nLocal data is saved."),
+                    "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning);
+                return;
+            }
+
+            _trayIcon.ShowBalloonTip(1200, "MvSticky", UiText.T("Cloudへ転送中", "Sending to Cloud"), System.Windows.Forms.ToolTipIcon.Info);
+            var progress = new Progress<CloudTransferProgress>(_ => { });
+            var result = await _cloudTransferService.TransferNoteAsync(package, progress, System.Threading.CancellationToken.None);
+            if (result.Cancelled)
+            {
+                WpfMessageBox.Show(UiText.T("Cloud転送はキャンセルされました。", "Cloud transfer was cancelled."), "MvSticky");
+                return;
+            }
+            if (!result.Success) throw new InvalidOperationException(result.ErrorMessage);
+
+            var account = await _cloudTransferService.GetAccountAsync(System.Threading.CancellationToken.None);
+            _settings.CloudAccountDisplayName = account?.DisplayName ?? _settings.CloudAccountDisplayName;
+            if (!_settings.CloudTransferredNoteIds.Contains(note.Id)) _settings.CloudTransferredNoteIds.Add(note.Id);
+            _settingsStore.Save(_settings);
+            var transferredMb = package.TotalBytes / (1024d * 1024d);
+            var missing = package.MissingMedia.Count > 0
+                ? UiText.T($"\n見つからないため除外：{package.MissingMedia.Count}件", $"\nMissing and excluded: {package.MissingMedia.Count}")
+                : string.Empty;
+            WpfMessageBox.Show(UiText.T(
+                $"Cloudへの転送が完了しました。\n付箋：{package.NoteTitle}\n転送サイズ：{transferredMb:0.0} MB\nアカウント：{_settings.CloudAccountDisplayName}{missing}",
+                $"Cloud transfer completed.\nNote: {package.NoteTitle}\nTransfer size: {transferredMb:0.0} MB\nAccount: {_settings.CloudAccountDisplayName}{missing}"),
+                "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Information);
+        }
+        catch (OperationCanceledException)
+        {
+            WpfMessageBox.Show(UiText.T("Cloud転送またはGoogleログインはキャンセルされました。", "Cloud transfer or Google sign-in was cancelled."), "MvSticky");
+        }
+        catch (Exception ex)
+        {
+            var message = UiText.T(
+                "Cloud転送に失敗しました。ローカルデータは保存されています。\n",
+                "Cloud transfer failed. Local data is saved.\n") + ex.Message;
+            if (ex.Message.Contains("CLOUD_GOOGLE_DRIVE_API_DISABLED", StringComparison.Ordinal))
+            {
+                var answer = WpfMessageBox.Show(
+                    message + UiText.T(
+                        "\n\nGoogle Drive APIの設定ページを開きますか？",
+                        "\n\nOpen the Google Drive API configuration page?"),
+                    "MvSticky",
+                    WpfMessageBoxButton.YesNo,
+                    WpfMessageBoxImage.Error);
+                if (answer == WpfMessageBoxResult.Yes)
+                {
+                    try
+                    {
+                        Process.Start(new ProcessStartInfo(
+                            "https://console.cloud.google.com/apis/library/drive.googleapis.com")
+                        { UseShellExecute = true });
+                    }
+                    catch { }
+                }
+            }
+            else
+            {
+                WpfMessageBox.Show(message, "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+            }
+        }
+        finally
+        {
+            _cloudTransfersInProgress.Remove(noteId);
+        }
     }
 
     private void CreateNoteFromBrowserCapture(BrowserImageCopyRequestedEventArgs e)
@@ -1234,6 +2670,131 @@ public sealed class AppController : IDisposable
         Save();
     }
 
+    private void DuplicateNote(StickyNote source)
+    {
+        const double offset = 36;
+        var pos = ClampToVirtualDesktop(source.Left + offset, source.Top + offset, source.Width, source.Height);
+        var now = DateTime.Now;
+
+        var copy = new StickyNote
+        {
+            Id = Guid.NewGuid(),
+            CreatedAt = now,
+            UpdatedAt = now,
+            TitleText = source.TitleText,
+            Text = source.Text,
+            FormattedTextXamlPackage = source.FormattedTextXamlPackage,
+            Color = GetNextPastelColorDifferentFrom(source.Color),
+            FontFamily = source.FontFamily,
+            FontSize = source.FontSize,
+            FontColor = source.FontColor,
+            TitleFontSize = source.TitleFontSize,
+            TitleFontColor = source.TitleFontColor,
+            CardFontSize = source.CardFontSize,
+            CardFontColor = source.CardFontColor,
+            TimestampFontSize = source.TimestampFontSize,
+            TimestampFontColor = source.TimestampFontColor,
+            Left = pos.X,
+            Top = pos.Y,
+            Width = source.Width,
+            Height = source.Height,
+            EditTextAreaHeight = source.EditTextAreaHeight,
+            EditMediaAreaHeight = source.EditMediaAreaHeight,
+            MediaCarouselIndex = source.MediaCarouselIndex,
+            IsUserSized = source.IsUserSized,
+            Topmost = source.Topmost,
+            IsEditMode = false,
+            StickySaverDisabled = source.StickySaverDisabled,
+            ManualOpacityPercent = source.ManualOpacityPercent,
+            PanelOpacity = source.PanelOpacity,
+            // A duplicate must not silently create a second reminder or a second cloud-managed original.
+            ReminderEnabled = false,
+            ReminderMode = source.ReminderMode,
+            ReminderAt = source.ReminderAt,
+            ReminderDailyTime = source.ReminderDailyTime,
+            ReminderHourlyMinute = source.ReminderHourlyMinute,
+            ReminderActiveStartTime = source.ReminderActiveStartTime,
+            ReminderActiveEndTime = source.ReminderActiveEndTime,
+            ReminderTimerMinutes = source.ReminderTimerMinutes,
+            ReminderSoundEnabled = source.ReminderSoundEnabled,
+            ReminderSoundPath = source.ReminderSoundPath,
+            ReminderLastFiredAt = null,
+            CloudSyncEnabled = false,
+            CloudSyncState = "Disabled",
+            CloudLastSyncedAtUtc = null,
+            CloudLastError = string.Empty,
+            CloudRevision = 0,
+            CloudFileExists = false,
+            CloudSyncProgressPercent = 0,
+            CloudAccountKey = string.Empty,
+            Blocks = new ObservableCollection<NoteBlock>(source.Blocks.Select(CloneNoteBlockForDuplicate)),
+            OverlayItems = new ObservableCollection<NoteOverlayItem>(source.OverlayItems.Select(CloneOverlayItemForDuplicate))
+        };
+
+        _notes.Add(copy);
+        ShowNote(copy);
+        Save();
+    }
+
+    private string GetNextPastelColorDifferentFrom(string sourceColor)
+    {
+        for (var i = 0; i < PastelPalette.Length; i++)
+        {
+            var color = GetNextPastelColor();
+            if (!string.Equals(color, sourceColor, StringComparison.OrdinalIgnoreCase))
+            {
+                return color;
+            }
+        }
+
+        return PastelPalette.First(color => !string.Equals(color, sourceColor, StringComparison.OrdinalIgnoreCase));
+    }
+
+    private static NoteBlock CloneNoteBlockForDuplicate(NoteBlock source) => new()
+    {
+        Id = Guid.NewGuid(),
+        Type = source.Type,
+        Source = source.Source,
+        OriginalSource = source.OriginalSource,
+        Title = source.Title,
+        BrowserThumbnailPath = source.BrowserThumbnailPath,
+        BrowserLastRefreshAt = source.BrowserLastRefreshAt,
+        BrowserLastAutoRefreshSkippedAt = source.BrowserLastAutoRefreshSkippedAt,
+        BrowserRefreshMinutes = source.BrowserRefreshMinutes,
+        BrowserShowTimer = source.BrowserShowTimer,
+        BrowserLoopEnabled = source.BrowserLoopEnabled,
+        BrowserInlineMode = source.BrowserInlineMode,
+        BrowserThumbnailMode = source.BrowserThumbnailMode,
+        MediaWidth = source.MediaWidth,
+        MediaHeight = source.MediaHeight,
+        MediaFillNote = source.MediaFillNote,
+        MediaZoom = source.MediaZoom,
+        MediaOffsetX = source.MediaOffsetX,
+        MediaOffsetY = source.MediaOffsetY,
+        CreatedAt = DateTime.Now
+    };
+
+    private static NoteOverlayItem CloneOverlayItemForDuplicate(NoteOverlayItem source) => new()
+    {
+        Id = Guid.NewGuid(),
+        Kind = source.Kind,
+        X = source.X,
+        Y = source.Y,
+        Width = source.Width,
+        Height = source.Height,
+        StrokeColor = source.StrokeColor,
+        StrokeThickness = source.StrokeThickness,
+        ImagePath = source.ImagePath,
+        Opacity = source.Opacity,
+        Text = source.Text,
+        TextFontFamily = source.TextFontFamily,
+        TextFontSize = source.TextFontSize,
+        ContentDisplayMode = source.ContentDisplayMode,
+        FlipHorizontal = source.FlipHorizontal,
+        FlipVertical = source.FlipVertical,
+        Points = source.Points.Select(point => new NoteOverlayPoint { X = point.X, Y = point.Y }).ToList()
+    };
+
     private string GetNextPastelColor()
     {
         var index = Math.Abs(_settings.NextColorIndex) % PastelPalette.Length;
@@ -1321,19 +2882,18 @@ public sealed class AppController : IDisposable
         var insidePalette = palette is not null && palette.IsVisible && IsPointInsideWindow(palette, screenX, screenY);
         var insidePreview = preview is not null && preview.IsVisible && IsPointInsideWindow(preview, screenX, screenY);
 
+        // 付箋マップは明示的に閉じるまで維持する。ウィンド外クリックでは閉じない。
         if (palette is not null && palette.IsVisible && !insidePalette && !insidePreview)
         {
-            WpfApplication.Current.Dispatcher.BeginInvoke(new Action(() =>
+            if (preview is not null && preview.IsVisible)
             {
-                _noteMiniPreviewWindow?.Close();
-                _noteMiniPreviewWindow = null;
-                _notePaletteWindow?.Close();
-                _notePaletteWindow = null;
-                HighlightNoteFromPalette(null);
-            }));
-
-            _desktopClickCount = 0;
-            return true;
+                WpfApplication.Current.Dispatcher.BeginInvoke(new Action(() =>
+                {
+                    _noteMiniPreviewWindow?.Close();
+                    _noteMiniPreviewWindow = null;
+                }));
+            }
+            return false;
         }
 
         if (preview is not null && preview.IsVisible && !insidePreview)
@@ -1566,13 +3126,20 @@ public sealed class AppController : IDisposable
         }
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
+        _cloudDriveManagerWindow?.Close();
+        _cloudConnectionManagerWindow?.Close();
         UninstallDesktopTripleClickHook();
         _saveDebounceTimer.Stop();
         _periodicSaveTimer.Stop();
+        _stickySaverIdleTimer.Stop();
+        _stickySaverFadeTimer.Stop();
+        System.Windows.Input.InputManager.Current.PreProcessInput -= OnGlobalPreProcessInput;
         _traySingleClickTimer?.Stop();
         _traySingleClickTimer?.Dispose();
         _traySingleClickTimer = null;
         _trayIcon.Visible = false;
+        _cloudBackgroundSync.Dispose();
+        _activityLog.Write("Info", "Application", "アプリ終了");
         _trayIcon.Dispose();
         WpfApplication.Current.Shutdown();
     }
@@ -1585,15 +3152,22 @@ public sealed class AppController : IDisposable
         }
         _notePaletteWindow?.Close();
         _noteMiniPreviewWindow?.Close();
+        _cloudDriveManagerWindow?.Close();
+        _cloudConnectionManagerWindow?.Close();
         UninstallDesktopTripleClickHook();
         _saveDebounceTimer.Stop();
         _periodicSaveTimer.Stop();
+        _stickySaverIdleTimer.Stop();
+        _stickySaverFadeTimer.Stop();
+        System.Windows.Input.InputManager.Current.PreProcessInput -= OnGlobalPreProcessInput;
         _traySingleClickTimer?.Stop();
         _traySingleClickTimer?.Dispose();
         _traySingleClickTimer = null;
         _trayIcon.Visible = false;
+        _cloudBackgroundSync.Dispose();
         _trayIcon.Dispose();
     }
+
 
     private void UninstallDesktopTripleClickHook()
     {

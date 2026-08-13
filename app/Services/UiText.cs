@@ -227,6 +227,11 @@ public static class UiText
         ["デスクトップ右クリックに『新規付箋』を追加"] = "Add 'New MvSticky note' to desktop context menu",
         ["デスクトップ右クリックから削除"] = "Remove from desktop context menu",
         ["保存フォルダを開く"] = "Open data folder",
+
+        ["ドライブ管理"] = "Drive Manager",
+        ["転送ログ表示"] = "Show transfer log",
+        ["動作ログ表示"] = "Show activity log",
+        ["Localフォルダを開く"] = "Open local folder",
         ["MvStickyについて"] = "About MvSticky",
         ["Help"] = "Help",
         ["MvStickyでできること"] = "What MvSticky Can Do",

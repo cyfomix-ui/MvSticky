@@ -33,7 +33,16 @@ public sealed class SettingsStore
             }
 
             var json = File.ReadAllText(_settingsPath);
-            return JsonSerializer.Deserialize<AppSettings>(json, _jsonOptions) ?? new AppSettings();
+            var settings = JsonSerializer.Deserialize<AppSettings>(json, _jsonOptions) ?? new AppSettings();
+            settings.CloudTransferLimitMb = Math.Clamp(settings.CloudTransferLimitMb <= 0 ? 256 : settings.CloudTransferLimitMb, 1, 256);
+            if (string.IsNullOrWhiteSpace(settings.CloudProvider)) settings.CloudProvider = "GoogleDrive";
+            if (!double.IsFinite(settings.CloudDriveManagerWindowLeft)) settings.CloudDriveManagerWindowLeft = -1;
+            if (!double.IsFinite(settings.CloudDriveManagerWindowTop)) settings.CloudDriveManagerWindowTop = -1;
+            if (!double.IsFinite(settings.CloudDriveManagerWindowWidth) || settings.CloudDriveManagerWindowWidth < 640) settings.CloudDriveManagerWindowWidth = 1120;
+            if (!double.IsFinite(settings.CloudDriveManagerWindowHeight) || settings.CloudDriveManagerWindowHeight < 440) settings.CloudDriveManagerWindowHeight = 760;
+            if (!double.IsFinite(settings.CloudDriveManagerDetailWidth) || settings.CloudDriveManagerDetailWidth < 280) settings.CloudDriveManagerDetailWidth = 420;
+            if (!double.IsFinite(settings.CloudDriveManagerFontScale)) settings.CloudDriveManagerFontScale = 1.0;
+            return settings;
         }
         catch
         {

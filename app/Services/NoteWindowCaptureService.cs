@@ -27,6 +27,11 @@ public static class NoteWindowCaptureService
     private const int DefaultMinLongEdge = 320;
     private const int DefaultMaxLongEdge = 1200;
 
+    public static byte[]? TryCapturePngNoUpscale(Window window, int maxLongEdge)
+    {
+        return TryCapturePng(window, 1, Math.Max(1, maxLongEdge), NoteWindowCaptureMode.ScreenThenPrintWindow);
+    }
+
     public static byte[]? TryCapturePng(Window window)
     {
         // Keep deletion-history behavior compatible: prefer the actual composed screen result.

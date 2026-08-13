@@ -14,4 +14,15 @@
 <table><tr><th>操作</th><th>動作</th></tr><tr><td>ファイル/URLをDrop</td><td>付箋へ添付します。</td></tr><tr><td>カードをシングルクリック</td><td>画像/動画/音声/URLを付箋内で表示・再生します。</td></tr><tr><td>カードをダブルクリック</td><td>既定アプリまたは既定ブラウザで開きます。</td></tr><tr><td>カード右上の ☰</td><td>メディアサイズ、更新、ブラウザ操作、お気に入り、拡張機能などのメニューを開きます。</td></tr><tr><td>編集モードの境界グリップ</td><td>本文欄とメディア欄の高さを調整します。</td></tr><tr><td>メディア下部グリップ</td><td>メディアごとの横幅・縦幅を調整します。</td></tr></table>
 <h2>ショートカット</h2>
 <table><tr><th>操作</th><th>動作</th></tr><tr><td><kbd>Ctrl</kbd> + ホイール</td><td>マウス位置に応じて文字サイズを変更します。</td></tr><tr><td><kbd>Ctrl</kbd> + <kbd>Shift</kbd> + ホイール</td><td>マウス位置に応じて文字色を変更します。</td></tr><tr><td><kbd>Alt</kbd> + ホイール</td><td>付箋色を切り替えます。</td></tr><tr><td><kbd>F5</kbd></td><td>付箋内ブラウザまたはURLサムネイルを更新します。</td></tr><tr><td>マウス戻る/進む</td><td>付箋内ブラウザの履歴を戻る/進むします。</td></tr><tr><td><kbd>Esc</kbd></td><td>検索/パレット/プレビューなどを閉じます。</td></tr></table>
-</main></body></html>
+
+<h2>保存フォルダと内容</h2>
+<div class="card"><p>MvSticky v0.5.59以降のPC版は、アプリ設定と作業データを原則として <code>%APPDATA%\MvSticky</code> に集約します。通常は <code>C:\Users\&lt;ユーザー名&gt;\AppData\Roaming\MvSticky</code> です。</p></div>
+<table><tr><th>場所</th><th>内容</th><th>扱い</th></tr>
+<tr><td><code>%APPDATA%\MvSticky</code></td><td><code>notes.json</code>、<code>settings.json</code>、<code>CloudAuth</code>、<code>Cloud</code>、<code>Logs</code>、<code>Playlists</code>、<code>WebView2UserData</code>、<code>ClipboardMedia</code>、<code>MediaCopies</code>、<code>BrowserThumbnails</code>、<code>NoteCaptures</code> などを保存します。</td><td>現在の標準保存先です。付箋データ、設定、Google認証情報、Drive転送キュー、WebView2作業領域、ログを含みます。</td></tr>
+<tr><td><code>%LOCALAPPDATA%\MvSticky</code></td><td>v0.5.58以前に作成された旧ログ、旧Cloudキュー、旧プレイリストなどが残る場合があります。</td><td>v0.5.59以降は新規保存先としては使いません。起動時に必要な旧データをRoaming側へ安全コピーしますが、自動削除はしません。</td></tr>
+<tr><td><code>MvSticky.exe.WebView2</code></td><td>旧WebView2のユーザーデータフォルダです。Cookie、OAuthログイン用セッション、WebView2キャッシュ、GPUCache、IndexedDB、localStorageなどのブラウザ内部データが入ります。</td><td>v0.5.59以降は新規作成しない想定です。MvStickyを終了後に削除できますが、Google再ログインが必要になる場合があります。通常のDarkModeや付箋設定はここではなく <code>%APPDATA%\MvSticky</code> 側です。</td></tr>
+<tr><td>EXEと同じフォルダ</td><td>アプリ実行ファイル、DLL、Help、Assetsなどの配布ファイルです。</td><td>実行中のユーザーデータは原則ここへ作成しません。</td></tr>
+</table>
+</main><section><h2>Google Drive Cloud転送</h2><p>付箋の右クリックメニューから、付箋1件をGoogle Driveへ手動転送できます。初回転送時だけGoogle公式ログインを開きます。既定上限は256MBで、超過時は何も転送しません。画像・文書・音声・動画・その他添付を種類別に選択できます。パスワードは保存せず、OAuthトークンはWindows DPAPIで暗号化します。復旧用バックアップとは別機能です。OneDriveは将来対応予定です。</p></section>
+<section><h2>サンプルデータの配布</h2><p>v0.5.62以降は、リポジトリルートの <code>SamplePack.ps1</code> で <code>_SampleSource/sample-source.json</code> からPWA公開用の <code>mobile-pwa/public/samples/&lt;samplePackId&gt;/sample-pack.json</code> と <code>media/</code> を生成できます。PWAの設定画面にある「サンプルをDriveへ取り込む」を押すと、現在接続中のGoogleアカウントのDrive appDataFolderへサンプル付箋とメディアをコピーします。ローカル実パスはDriveへ書き込みません。</p></section>
+</body></html>

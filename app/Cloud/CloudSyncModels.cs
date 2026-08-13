@@ -1,0 +1,6 @@
+using System;using System.Collections.Generic;
+namespace MvSticky.Cloud;
+public enum CloudSyncJobKind{UploadNote,DeleteNote,ImportMobileInbox}
+public enum CloudSyncJobState{Waiting,Checking,Transferring,Completed,Unchanged,RetryWaiting,Failed,DeleteWaiting,Deleted,Cancelled}
+public sealed class CloudSyncJob{public Guid JobId{get;set;}=Guid.NewGuid();public Guid NoteId{get;set;}public CloudSyncJobKind Kind{get;set;}public CloudSyncJobState State{get;set;}=CloudSyncJobState.Waiting;public DateTime CreatedAtUtc{get;set;}=DateTime.UtcNow;public DateTime NextAttemptAtUtc{get;set;}=DateTime.UtcNow;public int Attempt{get;set;}public long Revision{get;set;}public string Origin{get;set;}=string.Empty;public string LastError{get;set;}=string.Empty;public DateTime? DeleteNotBeforeUtc{get;set;}}
+public sealed class CloudTransferLogEntry{public DateTime TimestampUtc{get;set;}=DateTime.UtcNow;public Guid? NoteId{get;set;}public string NoteTitle{get;set;}=string.Empty;public string FileName{get;set;}=string.Empty;public CloudSyncJobState State{get;set;}public long SizeBytes{get;set;}public long TransferredBytes{get;set;}public string ErrorCode{get;set;}=string.Empty;public string Message{get;set;}=string.Empty;}

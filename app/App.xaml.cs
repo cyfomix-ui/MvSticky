@@ -16,9 +16,26 @@ public partial class App : WpfApplication
     private AppController? _controller;
     private readonly CancellationTokenSource _shutdownCancellation = new();
     private int _startupUpdateCheckStarted;
+    private readonly ActivityLogService _activityLog = new();
 
     protected override void OnStartup(WpfStartupEventArgs e)
     {
+        // Must run before base.OnStartup or any WebView2 control is constructed.
+        WebView2EnvironmentService.ConfigureProcessUserDataFolder();
+        DispatcherUnhandledException += (_, args) =>
+        {
+            _activityLog.Write("Fatal", "Application", "DispatcherUnhandledException", errorCode: args.Exception.GetType().Name, detail: args.Exception.ToString());
+        };
+        AppDomain.CurrentDomain.UnhandledException += (_, args) =>
+        {
+            _activityLog.Write("Fatal", "Application", "UnhandledException", errorCode: args.ExceptionObject?.GetType().Name ?? "Unknown", detail: args.ExceptionObject?.ToString() ?? "null");
+        };
+        TaskScheduler.UnobservedTaskException += (_, args) =>
+        {
+            _activityLog.Write("Error", "Application", "UnobservedTaskException", errorCode: args.Exception.GetType().Name, detail: args.Exception.ToString());
+            args.SetObserved();
+        };
+        _activityLog.Write("Info", "Application", "Startup");
         base.OnStartup(e);
 
         _singleInstance = new SingleInstanceService();

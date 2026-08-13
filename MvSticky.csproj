@@ -1,4 +1,4 @@
-﻿<Project Sdk="Microsoft.NET.Sdk">
+<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup>
     <OutputType>WinExe</OutputType>
     <TargetFramework>net8.0-windows</TargetFramework>
@@ -6,32 +6,95 @@
     <ImplicitUsings>disable</ImplicitUsings>
     <UseWPF>true</UseWPF>
     <UseWindowsForms>true</UseWindowsForms>
+    <Platforms>x64</Platforms>
+    <PlatformTarget>x64</PlatformTarget>
+    <Prefer32Bit>false</Prefer32Bit>
     <EnableDefaultApplicationDefinition>false</EnableDefaultApplicationDefinition>
     <ApplicationManifest>app.manifest</ApplicationManifest>
     <ApplicationIcon>Assets\MvSticky.ico</ApplicationIcon>
     <AssemblyName>MvSticky</AssemblyName>
     <RootNamespace>MvSticky</RootNamespace>
-    <Version>0.3.32</Version>
-    <AssemblyVersion>0.3.32.0</AssemblyVersion>
-    <FileVersion>0.3.32.0</FileVersion>
-    <InformationalVersion>0.3.32</InformationalVersion>
+    <Version>0.6.90</Version>
+    <AssemblyVersion>0.6.90.0</AssemblyVersion>
+    <FileVersion>0.6.90.0</FileVersion>
+    <InformationalVersion>0.6.90</InformationalVersion>
+    <IncludeSourceRevisionInInformationalVersion>false</IncludeSourceRevisionInInformationalVersion>
     <Company>Cyfomix</Company>
     <Authors>Kazu Matsu</Authors>
     <RepositoryUrl>https://github.com/cyfomix-ui/MvSticky</RepositoryUrl>
     <!-- Prevent stale files left by overwrite extraction from being compiled. -->
-    <DefaultItemExcludes>$(DefaultItemExcludes);**\bin\**;**\obj\**;tests\**</DefaultItemExcludes>
+    <DefaultItemExcludes>$(DefaultItemExcludes);**\bin\**;**\obj\**;tests\**;tools\**;_OldSource\**;_Worker\**;mobile-pwa\**;_SampleSource\**</DefaultItemExcludes>
   </PropertyGroup>
+
+  <!--
+    The production Google Desktop OAuth client ID is injected only at build time.
+    Normal source builds intentionally generate an empty configuration and retain all local features.
+  -->
+  <PropertyGroup>
+    <MvStickyGoogleDesktopClientId Condition="'$(MvStickyGoogleDesktopClientId)' == ''"></MvStickyGoogleDesktopClientId>
+    <MvStickyGoogleDesktopClientSecret Condition="'$(MvStickyGoogleDesktopClientSecret)' == ''"></MvStickyGoogleDesktopClientSecret>
+    <MvStickyOfficialRelease Condition="'$(MvStickyOfficialRelease)' == ''">false</MvStickyOfficialRelease>
+    <_MvStickyGoogleClientIdPattern>^(?!YOUR_|PLACEHOLDER)(?!.*\s)[A-Za-z0-9._-]{10,200}\.apps\.googleusercontent\.com$</_MvStickyGoogleClientIdPattern>
+    <_MvStickyGoogleClientIdValid>$([System.Text.RegularExpressions.Regex]::IsMatch('$(MvStickyGoogleDesktopClientId)', '$(_MvStickyGoogleClientIdPattern)'))</_MvStickyGoogleClientIdValid>
+    <_MvStickyGoogleClientSecretPattern>^(?!YOUR_|PLACEHOLDER)(?!.*\s)[A-Za-z0-9._~-]{8,300}$</_MvStickyGoogleClientSecretPattern>
+    <_MvStickyGoogleClientSecretValid>$([System.Text.RegularExpressions.Regex]::IsMatch('$(MvStickyGoogleDesktopClientSecret)', '$(_MvStickyGoogleClientSecretPattern)'))</_MvStickyGoogleClientSecretValid>
+    <_MvStickyOfficialCloudBuild Condition="'$(MvStickyOfficialRelease)' == 'true' and '$(_MvStickyGoogleClientIdValid)' == 'True' and '$(_MvStickyGoogleClientSecretValid)' == 'True'">true</_MvStickyOfficialCloudBuild>
+    <_MvStickyOfficialCloudBuild Condition="'$(_MvStickyOfficialCloudBuild)' == ''">false</_MvStickyOfficialCloudBuild>
+    <_GoogleOAuthGeneratedDirectory>$(BaseIntermediateOutputPath)$(Configuration)\$(TargetFramework)\Generated</_GoogleOAuthGeneratedDirectory>
+    <_GoogleOAuthGeneratedFile>$(_GoogleOAuthGeneratedDirectory)\GoogleOAuthBuildConfiguration.g.cs</_GoogleOAuthGeneratedFile>
+  </PropertyGroup>
+
+  <Target Name="GenerateGoogleOAuthBuildConfiguration" BeforeTargets="CoreCompile">
+    <Error Condition="'$(MvStickyOfficialRelease)' == 'true' and ('$(_MvStickyGoogleClientIdValid)' != 'True' or '$(_MvStickyGoogleClientSecretValid)' != 'True')"
+           Text="Official ReleaseにはGoogle Desktop OAuth Client IDとClient Secretが必要です。" />
+    <MakeDir Directories="$(_GoogleOAuthGeneratedDirectory)" />
+    <ItemGroup>
+      <_GoogleOAuthGeneratedLines Include="namespace MvSticky.Cloud%3B" />
+      <_GoogleOAuthGeneratedLines Include="internal static class GoogleOAuthBuildConfiguration" />
+      <_GoogleOAuthGeneratedLines Include="{" />
+      <_GoogleOAuthGeneratedLines Include="    internal const string DesktopClientId = &quot;$(MvStickyGoogleDesktopClientId)&quot;%3B" />
+      <_GoogleOAuthGeneratedLines Include="    internal const string DesktopClientSecret = &quot;$(MvStickyGoogleDesktopClientSecret)&quot;%3B" />
+      <_GoogleOAuthGeneratedLines Include="    internal const bool IsOfficialCloudBuild = $(_MvStickyOfficialCloudBuild)%3B" />
+      <_GoogleOAuthGeneratedLines Include="}" />
+    </ItemGroup>
+    <WriteLinesToFile File="$(_GoogleOAuthGeneratedFile)"
+                      Lines="@(_GoogleOAuthGeneratedLines)"
+                      Overwrite="true"
+                      Encoding="UTF-8" />
+    <ItemGroup>
+      <Compile Include="$(_GoogleOAuthGeneratedFile)" Visible="false" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <ApplicationDefinition Include="app\App.xaml" />
+    <InternalsVisibleTo Include="MvSticky.Cloud.Tests" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Remove="tests\**\*.cs" />
+    <!-- Keep separate helper projects from being compiled into the main app. -->
+    <Compile Remove="tools\**\*.cs" />
+    <!-- Backup/work directories can contain complete copies of the project. Never compile them. -->
+    <Compile Remove="_OldSource\**\*.cs" />
+    <Compile Remove="_Worker\**\*.cs" />
+    <Compile Remove="mobile-pwa\**\*.cs" />
+    <Compile Remove="_SampleSource\**\*.cs" />
+    <!-- Remove legacy root-level generated files left by older packages. -->
+    <Compile Remove="Generated\**\*.cs" />
     <Compile Remove="**\obj\**\*.cs" />
     <Compile Remove="**\bin\**\*.cs" />
+    <!-- Obsolete internal recorder sources may remain after overwrite extraction. Never compile them. -->
+    <Compile Remove="app\Services\ScreenRegionRecordingService.cs" />
+    <Compile Remove="app\Windows\QuickVideoRecordingWindow.cs" />
     <EmbeddedResource Remove="tests\**\*" />
+    <EmbeddedResource Remove="tools\**\*" />
+    <EmbeddedResource Remove="_OldSource\**\*" />
+    <EmbeddedResource Remove="_Worker\**\*" />
     <None Remove="tests\**\*" />
+    <None Remove="tools\**\*" />
+    <None Remove="_OldSource\**\*" />
+    <None Remove="_Worker\**\*" />
   </ItemGroup>
 
   <ItemGroup>

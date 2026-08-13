@@ -1,0 +1,58 @@
+name: Publish MvSticky Official Release
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: windows-latest
+    env:
+      MVSTICKY_GOOGLE_DESKTOP_CLIENT_ID: ${{ secrets.MVSTICKY_GOOGLE_DESKTOP_CLIENT_ID }}
+      MVSTICKY_GOOGLE_DESKTOP_CLIENT_SECRET: ${{ secrets.MVSTICKY_GOOGLE_DESKTOP_CLIENT_SECRET }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 8.0.x
+      - name: Prepare isolated PC build configuration
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:MVSTICKY_GOOGLE_DESKTOP_CLIENT_ID)) {
+            throw 'MVSTICKY_GOOGLE_DESKTOP_CLIENT_ID is not configured.'
+          }
+          if ([string]::IsNullOrWhiteSpace($env:MVSTICKY_GOOGLE_DESKTOP_CLIENT_SECRET)) {
+            throw 'MVSTICKY_GOOGLE_DESKTOP_CLIENT_SECRET is not configured.'
+          }
+          $configDirectory = Join-Path $env:APPDATA 'MvSticky'
+          New-Item -ItemType Directory -Path $configDirectory -Force | Out-Null
+          @{
+            GoogleDesktopClientId = $env:MVSTICKY_GOOGLE_DESKTOP_CLIENT_ID
+            GoogleDesktopClientSecret = $env:MVSTICKY_GOOGLE_DESKTOP_CLIENT_SECRET
+          } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $configDirectory 'BuildConfiguration.json') -Encoding utf8NoBOM
+      - name: Publish official PC build
+        shell: pwsh
+        run: ./BuildPC.ps1 -Configuration Release -Publish -OfficialRelease
+      - name: Remove temporary PC build configuration
+        if: always()
+        shell: pwsh
+        run: Remove-Item -LiteralPath (Join-Path $env:APPDATA 'MvSticky\BuildConfiguration.json') -Force -ErrorAction SilentlyContinue
+      - name: Package
+        shell: pwsh
+        run: |
+          $publish = 'bin/x64/Release/net8.0-windows/win-x64/publish'
+          Compress-Archive -Path "$publish/*" -DestinationPath 'MvSticky-win-x64.zip' -Force
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MvSticky-win-x64
+          path: MvSticky-win-x64.zip
+      - name: Attach to GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MvSticky-win-x64.zip

@@ -6,8 +6,10 @@ using System.Globalization;
 using System.IO;
 using System.Media;
 using System.Runtime.InteropServices;
+using System.Reflection;
 using System.Text;
 using System.Text.Json;
+using System.Threading;
 using System.Threading.Tasks;
 using System.Windows;
 using System.Windows.Controls;
@@ -25,10 +27,16 @@ using WpfImage = System.Windows.Controls.Image;
 using WpfMediaElement = System.Windows.Controls.MediaElement;
 using WpfTextBox = System.Windows.Controls.TextBox;
 using MvSticky.Models;
+using MvSticky.Controls;
 using MvSticky.Services;
+using MvSticky.Cloud;
 using WpfResizeMode = System.Windows.ResizeMode;
 using WpfWindowStyle = System.Windows.WindowStyle;
 using WpfWindow = System.Windows.Window;
+using WpfMessageBox = System.Windows.MessageBox;
+using WpfMessageBoxButton = System.Windows.MessageBoxButton;
+using WpfMessageBoxImage = System.Windows.MessageBoxImage;
+using WpfMessageBoxResult = System.Windows.MessageBoxResult;
 using WpfVisibility = System.Windows.Visibility;
 using WpfVerticalAlignment = System.Windows.VerticalAlignment;
 using WpfSeparator = System.Windows.Controls.Separator;
@@ -91,6 +99,19 @@ public sealed partial class StickyNoteWindow : WpfWindow
 {
     private const int WmEnterSizeMove = 0x0231;
     private const int WmExitSizeMove = 0x0232;
+    private const int WmMouseHWheel = 0x020E;
+    private const int WmNcHitTest = 0x0084;
+    private const int HtClient = 1;
+    private const int HtLeft = 10;
+    private const int HtRight = 11;
+    private const int HtTop = 12;
+    private const int HtTopLeft = 13;
+    private const int HtTopRight = 14;
+    private const int HtBottom = 15;
+    private const int HtBottomLeft = 16;
+    private const int HtBottomRight = 17;
+    private const double ResizeFrameDip = 14.0;
+
 
     private static readonly string[] PresetNoteColors =
     {
@@ -119,14 +140,24 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private static readonly BrowserFavoritesStore BrowserFavorites = new();
     private static readonly List<string> RecentCustomNoteColors = LoadRecentCustomNoteColors();
     private static readonly List<string> RecentCustomFontColors = LoadRecentCustomFontColors();
-    private static readonly string[] FontColorCycle = { "#FF000000", "#FF0000FF", "#FFFF0000", "#FF00FF00", "#FF00FFFF", "#FFFFFF00", "#FF808080", "#FFFFFFFF" };
+    private static readonly string[] FontColorCycle =
+    {
+        "#FF000000", "#FF404040", "#FF808080", "#FFFFFFFF",
+        "#FFFF0000", "#FFFF6A00", "#FFFFC000", "#FFFFFF00",
+        "#FF70AD47", "#FF00B050", "#FF00B0F0", "#FF0070C0",
+        "#FF0000FF", "#FF7030A0", "#FFC000C0", "#FFFF69B4"
+    };
     private readonly StickyNote _note;
+    private readonly ActivityLogService _activityLog = new();
     private readonly Border _root;
+    private readonly Grid _timestampGrid;
     private readonly TextBlock _timestampLabel;
     private readonly TextBlock _alarmStatusLabel;
     private readonly UIElement _header;
     private readonly TextBlock _titleViewer;
     private readonly WpfTextBox _titleEditor;
+    private readonly TextBlock _cloudSyncStatusLabel;
+    private readonly ProgressBar _cloudSyncProgressBar;
     private readonly WpfButton _alarmButton;
     private readonly ResizeGrip _resizeGrip;
     private readonly UIElement _leftResizeGrip;
@@ -134,7 +165,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private readonly RowDefinition _splitterRow;
     private readonly RowDefinition _cardsRow;
     private readonly GridSplitter _editPanelSplitter;
-    private readonly WpfTextBox _editor;
+    private readonly UnifiedNoteRichTextBox _editor;
     private readonly TextBlock _viewer;
     private readonly StackPanel _cardsPanel;
     private readonly ScrollViewer _cardsScroller;
@@ -143,6 +174,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private Point _dragStart;
     private bool _dragCandidate;
     private bool _dragMoved;
+    private bool _desktopMultiSelected;
+    private bool _desktopSelectionClearPending;
     private NoteBlock? _dragBlock;
     private bool _suppressInternalMediaDrop;
     private Guid? _inlinePreviewBlockId;
@@ -160,12 +193,15 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private readonly DispatcherTimer _reminderTimer;
     private readonly DispatcherTimer _browserRefreshTimer;
     private readonly Dictionary<Guid, WebView2> _inlineBrowsers = new();
+    private readonly Dictionary<Guid, FrameworkElement> _mediaViewportElements = new();
     private readonly Dictionary<Guid, TextBlock> _browserRefreshStatusLabels = new();
     private readonly Dictionary<Guid, TextBlock> _browserZoomLabels = new();
     private readonly Dictionary<Guid, TextBlock> _browserColorSchemeLabels = new();
     private readonly Dictionary<Guid, string> _inlineBrowserNavigatedUrls = new();
     private readonly HashSet<Guid> _inlineBrowserNavigationStarting = new();
     private readonly HashSet<Guid> _refreshingUrlBlocks = new();
+    private readonly HashSet<Guid> _stickySaverNavigationHookedBlocks = new();
+    private double _stickySaverVisualLevel = 1.0;
     private readonly List<WinFormsContextMenuStrip> _pendingMenuDispose = new();
     private bool _winFormsMenuOpen;
     private NoteBlock? _mediaPanBlock;
@@ -174,6 +210,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private bool _mediaPanMoved;
     private double _mediaPanStartOffsetX;
     private double _mediaPanStartOffsetY;
+    private bool _textCtrlWheelPending;
+    private int _pendingTextCtrlWheelDirection;
+    private bool _textCtrlWheelFormatting;
+    private DispatcherTimer? _textCtrlWheelPersistTimer;
     private MediaPlayer? _reminderMediaPlayer;
     private DispatcherTimer? _mediaCarouselImageTimer;
     private DispatcherTimer? _mediaCarouselProgressTimer;
@@ -186,7 +226,16 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     public event EventHandler? NoteChanged;
     public event EventHandler? NoteDeleteRequested;
+    public event EventHandler? NoteDuplicateRequested;
+    public event EventHandler? CloudSyncChanged;
     public event EventHandler<BrowserImageCopyRequestedEventArgs>? BrowserImageCopyRequested;
+    public event EventHandler? UserInteracted;
+    public event EventHandler? DesktopSelectionToggleRequested;
+    public event EventHandler? DesktopSelectionClearRequested;
+    public event EventHandler? DesktopGroupDragStarted;
+    public event EventHandler? DesktopGroupDragCompleted;
+    public event Action<string>? SelectedNotesCommandRequested;
+    public Func<int>? SelectedNotesCountProvider { get; set; }
 
     private static readonly IntPtr HwndBottom = new IntPtr(1);
     private const uint SwpNoSize = 0x0001;
@@ -263,7 +312,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         _browserRefreshTimer.Tick += async (_, _) => await CheckBrowserRefreshesAsync();
 
-        Title = "MvSticky";
+        Title = BuildWindowTitle();
         Width = Math.Max(220, note.Width);
         Height = Math.Max(160, note.Height);
         Left = note.Left;
@@ -274,7 +323,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
         ShowActivated = false;
         Topmost = note.Topmost;
         WindowStyle = WpfWindowStyle.None;
-        ResizeMode = note.IsEditMode ? WpfResizeMode.CanResizeWithGrip : WpfResizeMode.NoResize;
+        _note.IsEditMode = true; // v0.6.35: VIEW/EDIT modes are unified into an always-editable note.
+        ResizeMode = WpfResizeMode.CanResizeWithGrip;
         AllowsTransparency = true;
         Background = WpfBrushes.Transparent;
         AllowDrop = true;
@@ -287,7 +337,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
             CornerRadius = new CornerRadius(8),
             Padding = new Thickness(8),
             Background = MakeBrush(note.Color, 245),
-            SnapsToDevicePixels = true
+            SnapsToDevicePixels = true,
+            ClipToBounds = true
         };
 
         var grid = new Grid();
@@ -297,10 +348,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
-        var timestampGrid = new Grid
+        _timestampGrid = new Grid
         {
-            HorizontalAlignment = WpfHorizontalAlignment.Stretch
+            HorizontalAlignment = WpfHorizontalAlignment.Stretch,
+            Background = WpfBrushes.Transparent
         };
+        var timestampGrid = _timestampGrid;
         timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         timestampGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
@@ -313,12 +366,14 @@ public sealed partial class StickyNoteWindow : WpfWindow
             Margin = new Thickness(2, 0, 2, 2),
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis,
-            VerticalAlignment = WpfVerticalAlignment.Center
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            HorizontalAlignment = WpfHorizontalAlignment.Center,
+            TextAlignment = TextAlignment.Center
         };
         _timestampLabel.MouseEnter += (_, _) => _timestampLabel.Tag = "hover";
         _timestampLabel.MouseLeave += (_, _) => _timestampLabel.Tag = null;
         _timestampLabel.PreviewMouseWheel += OnTimestampPreviewMouseWheel;
-        Grid.SetColumn(_timestampLabel, 0);
+        Grid.SetColumn(_timestampLabel, 1);
         timestampGrid.Children.Add(_timestampLabel);
 
         _alarmStatusLabel = new TextBlock
@@ -337,7 +392,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         timestampGrid.Children.Add(_alarmStatusLabel);
 
         _alarmButton = MakeHeaderButton("⏰", UiText.T("時刻指定アラーム", "Scheduled alarm"));
-        _alarmButton.Visibility = _note.IsEditMode ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _alarmButton.Visibility = WpfVisibility.Visible;
         _alarmButton.Click += (_, _) => OpenReminderSettings();
         Grid.SetColumn(_alarmButton, 3);
         timestampGrid.Children.Add(_alarmButton);
@@ -358,6 +413,82 @@ public sealed partial class StickyNoteWindow : WpfWindow
         grid.Children.Add(timestampGrid);
 
         var titleHost = new Grid();
+        titleHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleHost.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        titleHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(86) });
+        titleHost.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var cloudSyncCheckBox = new System.Windows.Controls.CheckBox
+        {
+            IsChecked = _note.CloudSyncEnabled,
+            ToolTip = UiText.T("この付箋をCloud同期対象にする", "Include this note in Cloud sync"),
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = new Thickness(2, 5, 6, 0),
+            MinWidth = 18,
+            MinHeight = 18
+        };
+        cloudSyncCheckBox.Checked += (_, _) =>
+        {
+            if (_suppressChange) return;
+            _note.CloudSyncEnabled = true;
+            _note.CloudSyncState = "Waiting";
+            _note.CloudSyncProgressPercent = 0;
+            UpdateCloudSyncStatusDisplay();
+            _note.CloudRevision++;
+            MarkChanged();
+            CloudSyncChanged?.Invoke(this, EventArgs.Empty);
+        };
+        cloudSyncCheckBox.Unchecked += (_, _) =>
+        {
+            if (_suppressChange) return;
+            var cloudMayExist = _note.CloudFileExists || _note.CloudLastSyncedAtUtc is not null;
+            if (cloudMayExist)
+            {
+                var result = WpfMessageBox.Show(
+                    UiText.T(
+                        "この付箋とCloudへ転送済みの添付ファイルをGoogle Driveから削除しますか？\nローカルの付箋と添付ファイルは削除されません。",
+                        "This note's data in Google Drive will be deleted.\nThe local note data will not be deleted.\nDo you want to continue?"),
+                    UiText.T("Google Driveから削除", "Delete from Google Drive"),
+                    WpfMessageBoxButton.YesNo,
+                    WpfMessageBoxImage.Warning);
+                if (result != WpfMessageBoxResult.Yes)
+                {
+                    _suppressChange = true;
+                    cloudSyncCheckBox.IsChecked = true;
+                    _suppressChange = false;
+                    return;
+                }
+            }
+            _note.CloudSyncEnabled = false;
+            _note.CloudSyncState = cloudMayExist ? "DeleteWaiting" : "Disabled";
+            _note.CloudSyncProgressPercent = 0;
+            UpdateCloudSyncStatusDisplay();
+            _note.CloudRevision++;
+            MarkChanged();
+            CloudSyncChanged?.Invoke(this, EventArgs.Empty);
+        };
+        Grid.SetColumn(cloudSyncCheckBox, 0);
+        titleHost.Children.Add(cloudSyncCheckBox);
+        _cloudSyncStatusLabel = new TextBlock
+        {
+            VerticalAlignment = WpfVerticalAlignment.Center,
+            Margin = new Thickness(0, 2, 6, 4),
+            FontSize = 10,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            ToolTip = UiText.T("Cloud同期状態", "Cloud sync status")
+        };
+        Grid.SetColumn(_cloudSyncStatusLabel, 1);
+        titleHost.Children.Add(_cloudSyncStatusLabel);
+        _cloudSyncProgressBar = new ProgressBar
+        {
+            Minimum = 0,
+            Maximum = 100,
+            Height = 5,
+            Margin = new Thickness(0, 18, 6, 4),
+            Visibility = WpfVisibility.Collapsed
+        };
+        Grid.SetColumn(_cloudSyncProgressBar, 2);
+        titleHost.Children.Add(_cloudSyncProgressBar);
+        UpdateCloudSyncStatusDisplay();
         _titleViewer = new TextBlock
         {
             Text = _note.TitleText,
@@ -381,16 +512,20 @@ public sealed partial class StickyNoteWindow : WpfWindow
             _titleViewer.Text = _titleEditor.Text;
             MarkChanged();
         };
+        Grid.SetColumn(_titleViewer, 3);
+        Grid.SetColumn(_titleEditor, 3);
         titleHost.Children.Add(_titleViewer);
         titleHost.Children.Add(_titleEditor);
-        Grid.SetRow(titleHost, 1);
+        titleHost.Margin = new Thickness(0, 0, 112, 0);
+        Panel.SetZIndex(titleHost, 2);
+        Grid.SetRow(titleHost, 0);
         grid.Children.Add(titleHost);
 
         _header = BuildHeader();
         Grid.SetRow(_header, 2);
         grid.Children.Add(_header);
 
-        var body = new Grid();
+        var body = new Grid { ClipToBounds = true };
         _textRow = new RowDefinition { Height = new GridLength(1, GridUnitType.Star), MinHeight = 44 };
         _splitterRow = new RowDefinition { Height = new GridLength(0) };
         _cardsRow = new RowDefinition { Height = GridLength.Auto, MinHeight = 0 };
@@ -405,30 +540,45 @@ public sealed partial class StickyNoteWindow : WpfWindow
             Margin = new Thickness(2, 4, 2, 4)
         };
 
-        _editor = new WpfTextBox
+        _editor = new UnifiedNoteRichTextBox
         {
-            Text = _note.Text,
             AcceptsReturn = true,
             AcceptsTab = true,
-            TextWrapping = TextWrapping.Wrap,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            Background = new SolidColorBrush(WpfColor.FromArgb(75, 255, 255, 255)),
-            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(90, 70, 60, 40)),
-            Padding = new Thickness(6),
-            Margin = new Thickness(0, 6, 0, 6)
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            Background = WpfBrushes.Transparent,
+            BorderThickness = new Thickness(0),
+            Padding = new Thickness(2, 4, 2, 4),
+            Margin = new Thickness(0),
+            IsUndoEnabled = true,
+            UndoLimit = -1
         };
+        _editor.Text = UnifiedNoteText.Combine(_note.TitleText, _note.Text);
+        if (!_editor.TryLoadFormatting(_note.FormattedTextXamlPackage))
+        {
+            _editor.ApplyTitleDefaults(GetTitleFontSize(), MakeBrush(GetTitleFontColor(), 255));
+        }
+        _editor.ResetUndoHistory();
         _editor.TextChanged += (_, _) =>
         {
-            if (_suppressChange) return;
-            _note.Text = _editor.Text;
-            _viewer.Text = _editor.Text;
+            if (_suppressChange || _editor.IsKeyboardFocusWithin && _editor.IsReadOnly) return;
+            var parts = UnifiedNoteText.Split(_editor.Text);
+            _note.TitleText = parts.Title;
+            _note.Text = parts.Body;
+            _titleEditor.Text = parts.Title;
+            _titleViewer.Text = parts.Title;
+            _viewer.Text = parts.Body;
+            _note.FormattedTextXamlPackage = _editor.SaveFormatting();
             MarkChanged();
         };
         _editor.PreviewKeyDown += OnEditorPreviewKeyDown;
+        _editor.PreviewMouseWheel += OnUnifiedEditorPreviewMouseWheel;
+        _editor.ContextMenu = BuildUnifiedEditorContextMenu();
 
         var textHost = new Grid();
         textHost.Children.Add(_viewer);
         textHost.Children.Add(_editor);
+        InitializeOverlayLayers(textHost);
         Grid.SetRow(textHost, 0);
         body.Children.Add(textHost);
 
@@ -461,7 +611,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Content = _cardsPanel,
             MaxHeight = 180,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
+            HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
+            CanContentScroll = false
         };
         Grid.SetRow(_cardsScroller, 2);
         body.Children.Add(_cardsScroller);
@@ -480,7 +632,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             Width = 24,
             Height = 24,
             Opacity = 0.78,
-            ToolTip = UiText.T("右下をドラッグして付箋サイズを変更", "Drag the bottom-right corner to resize the note")
+            ToolTip = UiText.T("枠または右下をドラッグして付箋サイズを変更", "Drag the frame or bottom-right corner to resize the note")
         };
         _resizeGrip.PreviewMouseLeftButtonDown += (_, _) => _isUserResizingWindow = true;
         _resizeGrip.PreviewMouseLeftButtonUp += (_, _) => CompleteUserWindowResize();
@@ -499,17 +651,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
         PreviewMouseWheel += OnStickyPreviewMouseWheel;
         PreviewKeyDown += OnStickyPreviewKeyDown;
 
-        MouseDoubleClick += (_, e) =>
-        {
-            if (e.ChangedButton == MouseButton.Left && !_note.IsEditMode)
-            {
-                SetEditMode(true);
-                e.Handled = true;
-            }
-        };
         MouseRightButtonUp += OnStickyRightButtonUp;
 
         PreviewMouseDown += OnWindowPreviewMouseDown;
+        PreviewMouseLeftButtonUp += OnStickyPreviewMouseLeftButtonUp;
         MouseLeftButtonDown += OnStickyMouseLeftButtonDown;
         MouseMove += OnStickyMouseMove;
         MouseLeftButtonUp += OnStickyMouseLeftButtonUp;
@@ -550,16 +695,16 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         Deactivated += (_, _) =>
         {
+            // Any loss of focus immediately ends overlay editing. The note returns to
+            // the clean display state with every layer fully visible and no layer button selected.
+            LeaveOverlayEditingForFocusLoss();
+
             if (_winFormsMenuOpen)
             {
                 return;
             }
 
-            if (_note.IsEditMode && ContextMenu?.IsOpen != true)
-            {
-                FlushToModel();
-                SetEditMode(false, focusEditor: false);
-            }
+            FlushToModel();
 
             // v0.3.24: focus loss must not stop audio/video playback.
 
@@ -574,7 +719,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
         UpdateTimestampLabel();
         UpdateAlarmStatusLabel();
         RenderCards();
-        SetEditMode(_note.IsEditMode, focusEditor: false);
+        SetEditMode(true, focusEditor: false);
+        ApplyEffectiveNoteOpacity();
         UpdateAlarmButtonVisual();
         _reminderTimer.Start();
         _browserRefreshTimer.Start();
@@ -838,6 +984,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return text.Length > maxChars ? text[..maxChars] + "..." : text;
     }
 
+    public void SetDesktopMultiSelection(bool selected)
+    {
+        _desktopMultiSelected = selected;
+        UpdateVisualMode();
+    }
+
     public void FlashPaletteHighlight(int flashes = 3)
     {
         Show();
@@ -935,6 +1087,42 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
     }
 
+    private static DependencyObject? GetParentDependencyObject(DependencyObject? source)
+    {
+        if (source is null)
+        {
+            return null;
+        }
+
+        if (source is ContentElement contentElement)
+        {
+            var contentParent = ContentOperations.GetParent(contentElement);
+            if (contentParent is not null)
+            {
+                return contentParent;
+            }
+
+            if (contentElement is FrameworkContentElement frameworkContentElement)
+            {
+                return frameworkContentElement.Parent;
+            }
+
+            return null;
+        }
+
+        if (source is Visual || source is System.Windows.Media.Media3D.Visual3D)
+        {
+            return VisualTreeHelper.GetParent(source);
+        }
+
+        if (source is FrameworkElement frameworkElement)
+        {
+            return frameworkElement.Parent;
+        }
+
+        return null;
+    }
+
     private bool IsMouseInsideTitleArea(DependencyObject? source)
     {
         while (source is not null)
@@ -944,7 +1132,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -959,7 +1147,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -974,7 +1162,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -989,7 +1177,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -997,6 +1185,32 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void OnWindowPreviewKeyDown(object sender, KeyEventArgs e)
     {
+        UserInteracted?.Invoke(this, EventArgs.Empty);
+
+        var modifiers = Keyboard.Modifiers;
+        if ((modifiers & ModifierKeys.Control) != 0 && e.Key is Key.Z or Key.Y)
+        {
+            if (_layerMode == NoteLayerMode.Shape || _layerMode == NoteLayerMode.Image)
+            {
+                var changed = e.Key == Key.Z ? UndoOverlayEdit() : RedoOverlayEdit();
+                if (changed) e.Handled = true;
+                return;
+            }
+
+            if (_layerMode == NoteLayerMode.Text && _editor.IsKeyboardFocusWithin)
+            {
+                if (e.Key == Key.Z && _editor.CanUndo) _editor.Undo();
+                else if (e.Key == Key.Y && _editor.CanRedo) _editor.Redo();
+                e.Handled = true;
+                return;
+            }
+        }
+
+        if (modifiers == ModifierKeys.None && e.Key == Key.Delete && DeleteSelectedOverlay())
+        {
+            e.Handled = true;
+            return;
+        }
         if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && e.Key == Key.P)
         {
             var block = GetSelectedPlayableMediaBlock();
@@ -1013,9 +1227,27 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != 0 && e.Key == Key.O)
+        {
+            var block = GetCurrentCarouselMediaBlock();
+            if (block is not null)
+            {
+                if (block.Type == NoteBlockType.Image)
+                {
+                    OpenImagePreviewExternally(block);
+                }
+                else
+                {
+                    TryOpenPreview(block);
+                }
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (e.Key == Key.F5)
         {
-            RefreshInlineBrowserOrSelectedUrl();
+            RefreshCurrentNoteContent();
             e.Handled = true;
         }
     }
@@ -1088,6 +1320,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         _browserRefreshStatusLabels.Remove(blockId);
         _browserZoomLabels.Remove(blockId);
         _browserColorSchemeLabels.Remove(blockId);
+        _stickySaverNavigationHookedBlocks.Remove(blockId);
     }
 
     private static void DetachElementFromParent(UIElement element)
@@ -1155,6 +1388,37 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return;
             }
 
+            if (_stickySaverNavigationHookedBlocks.Add(block.Id))
+            {
+                core.NavigationCompleted += (_, _) =>
+                {
+                    _ = ApplyStickySaverBrowserVisualAsync(browser, _stickySaverVisualLevel);
+                };
+                core.WebMessageReceived += (_, e) =>
+                {
+                    try
+                    {
+                        if (string.Equals(e.TryGetWebMessageAsString(), "MvSticky.UserInteracted", StringComparison.Ordinal))
+                        {
+                            UserInteracted?.Invoke(this, EventArgs.Empty);
+                        }
+                    }
+                    catch
+                    {
+                    }
+                };
+                _ = core.AddScriptToExecuteOnDocumentCreatedAsync("""
+                    (() => {
+                      const notify = () => {
+                        try { chrome.webview.postMessage('MvSticky.UserInteracted'); } catch (_) {}
+                      };
+                      window.addEventListener('pointerdown', notify, true);
+                      window.addEventListener('wheel', notify, { capture: true, passive: true });
+                      window.addEventListener('keydown', notify, true);
+                    })();
+                    """);
+            }
+
             var browserExtensionInstalledNow = await BrowserExtensionRuntimeService.EnsureSavedExtensionsInstalledAsync(core.Profile);
             ApplyBrowserColorScheme(browser, block, url);
             try
@@ -1187,6 +1451,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             block.BrowserLastRefreshAt = DateTime.Now;
             block.BrowserLastAutoRefreshSkippedAt = null;
             UpdateBrowserRefreshStatusLabel(block);
+            _ = ApplyStickySaverBrowserVisualAsync(browser, _stickySaverVisualLevel);
             MarkChanged();
         }
         catch
@@ -1230,6 +1495,112 @@ public sealed partial class StickyNoteWindow : WpfWindow
             ApplyBrowserColorScheme(browser, block);
         }
         await ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true);
+    }
+
+    public void SetStickySaverVisualLevel(double level)
+    {
+        _stickySaverVisualLevel = Math.Clamp(level, 0.1, 1.0);
+        ApplyEffectiveNoteOpacity();
+    }
+
+    private double GetManualOpacityLevel()
+    {
+        return _note.ManualOpacityPercent is >= 10 and <= 90
+            ? _note.ManualOpacityPercent / 100.0
+            : 1.0;
+    }
+
+    private void ApplyEffectiveNoteOpacity()
+    {
+        // Manual per-note opacity remains active even after Sticky Saver wakes the note.
+        // While Sticky Saver is dimming, the lower of the two levels wins.
+        var effective = Math.Clamp(Math.Min(GetManualOpacityLevel(), _stickySaverVisualLevel), 0.1, 1.0);
+        try
+        {
+            Opacity = effective;
+        }
+        catch
+        {
+        }
+
+        foreach (var browser in _inlineBrowsers.Values.ToArray())
+        {
+            _ = ApplyStickySaverBrowserVisualAsync(browser, effective);
+        }
+    }
+
+    private static async Task ApplyStickySaverBrowserVisualAsync(WebView2 browser, double level)
+    {
+        try
+        {
+            if (browser.CoreWebView2 is null)
+            {
+                return;
+            }
+
+            var normalized = Math.Clamp(level, 0.1, 1.0);
+            if (normalized >= 0.999)
+            {
+                await browser.CoreWebView2.ExecuteScriptAsync("""
+                    (() => {
+                      const root = document.documentElement;
+                      if (!root) return;
+                      root.style.removeProperty('filter');
+                      root.style.removeProperty('opacity');
+                      root.style.removeProperty('transition');
+                    })();
+                    """);
+                return;
+            }
+
+            var brightness = Math.Clamp(0.18 + normalized * 0.82, 0.18, 1.0);
+            var saturation = Math.Clamp(0.20 + normalized * 0.80, 0.20, 1.0);
+            var opacity = Math.Clamp(0.35 + normalized * 0.65, 0.35, 1.0);
+            var brightnessText = brightness.ToString("0.###", CultureInfo.InvariantCulture);
+            var saturationText = saturation.ToString("0.###", CultureInfo.InvariantCulture);
+            var opacityText = opacity.ToString("0.###", CultureInfo.InvariantCulture);
+            var script = string.Concat(
+                "(() => {",
+                "const root = document.documentElement;",
+                "if (!root) return;",
+                "root.style.setProperty('transition', 'filter 280ms linear, opacity 280ms linear', 'important');",
+                "root.style.setProperty('filter', 'brightness(", brightnessText, ") saturate(", saturationText, ")', 'important');",
+                "root.style.setProperty('opacity', '", opacityText, "', 'important');",
+                "})();");
+            await browser.CoreWebView2.ExecuteScriptAsync(script);
+        }
+        catch
+        {
+        }
+    }
+
+    private void RefreshCurrentNoteContent()
+    {
+        FlushToModel();
+        ApplyNoteTextStyle();
+        UpdateTimestampLabel();
+        UpdateAlarmStatusLabel();
+
+        var targetUrl = _inlinePreviewBlockId is Guid activeId
+            ? _note.Blocks.FirstOrDefault(x => x.Id == activeId && x.Type == NoteBlockType.Url)
+            : null;
+        targetUrl ??= GetPrimaryFillMediaBlock() is NoteBlock fillUrl && fillUrl.Type == NoteBlockType.Url
+            ? fillUrl
+            : _note.Blocks.FirstOrDefault(x => x.Type == NoteBlockType.Url);
+
+        if (targetUrl is not null)
+        {
+            _ = ReloadBrowserContentAsync(targetUrl, forceNavigateIfNeeded: true);
+        }
+        else
+        {
+            // BitmapImage is created with OnLoad, so rebuilding cards reloads image,
+            // video thumbnail, audio artwork and file-card presentation from disk.
+            RenderCards();
+            InvalidateMeasure();
+            InvalidateVisual();
+            UpdateLayout();
+        }
     }
 
     private void RefreshInlineBrowserOrSelectedUrl()
@@ -1456,7 +1827,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -1465,6 +1836,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private void AttachMediaViewportHandlers(FrameworkElement element, NoteBlock block, bool isBrowser)
     {
         element.Focusable = true;
+        _mediaViewportElements[block.Id] = element;
 
         if (isBrowser)
         {
@@ -1480,7 +1852,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
             };
 
             // マウスの戻る/進むボタンをWebView2の履歴移動へ割り当てる。
-            // WebView2の内部HWND側で拾われる環境もあるが、WPF側へ上がってきた場合も確実に処理する。
             element.PreviewMouseDown += (_, e) =>
             {
                 if (e.ChangedButton == MouseButton.XButton1)
@@ -1505,7 +1876,21 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return;
             }
 
-            AdjustMediaZoom(block, element, e.Delta);
+            if ((Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+            {
+                AdjustMediaZoom(block, element, e.Delta);
+                e.Handled = true;
+                return;
+            }
+
+            var step = Math.Max(36, Math.Abs(e.Delta) / 120.0 * 56.0);
+            if (PanMediaViewport(block, element, 0, e.Delta > 0 ? step : -step))
+            {
+                e.Handled = true;
+                return;
+            }
+
+            ScrollCardsByWheel(e.Delta);
             e.Handled = true;
         };
 
@@ -1550,17 +1935,15 @@ public sealed partial class StickyNoteWindow : WpfWindow
             var dx = p.X - _mediaPanStart.X;
             var dy = p.Y - _mediaPanStart.Y;
 
-            // 小さなブレはクリックとして扱う。ここで即Handledしていたため、
-            // 画像/動画/音声のシングルクリックが親カードへ届かず、
-            // インライン再生/停止できない状態になっていた。
             if (!_mediaPanMoved && Math.Abs(dx) < 5 && Math.Abs(dy) < 5)
             {
                 return;
             }
 
             _mediaPanMoved = true;
-            block.MediaOffsetX = Math.Clamp(_mediaPanStartOffsetX + dx, -4000, 4000);
-            block.MediaOffsetY = Math.Clamp(_mediaPanStartOffsetY + dy, -4000, 4000);
+            var (clampedX, clampedY) = ClampMediaViewportOffsets(block, element, _mediaPanStartOffsetX + dx, _mediaPanStartOffsetY + dy);
+            block.MediaOffsetX = clampedX;
+            block.MediaOffsetY = clampedY;
             ApplyMediaViewportTransform(element, block);
             MarkChanged();
 
@@ -1595,8 +1978,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 }
                 else
                 {
-                    // 非ブラウザメディア内部をクリックした場合も、カードクリックと同じく
-                    // シングルクリックでインライン表示/再生、再クリックで停止する。
                     TryOpenPreview(block);
                 }
 
@@ -1617,9 +1998,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void AdjustMediaZoom(NoteBlock block, FrameworkElement element, int wheelDelta)
     {
-        var current = block.MediaZoom is >= 0.25 and <= 6.0 ? block.MediaZoom : 1.0;
-        var factor = wheelDelta > 0 ? 1.10 : 1.0 / 1.10;
-        block.MediaZoom = Math.Clamp(current * factor, 0.25, 6.0);
+        var current = block.MediaZoom is >= 0.25 and <= 4.0 ? block.MediaZoom : 1.0;
+        var factor = wheelDelta > 0 ? 1.15 : 1.0 / 1.15;
+        block.MediaZoom = Math.Clamp(current * factor, 0.25, 4.0);
+        var (clampedX, clampedY) = ClampMediaViewportOffsets(block, element, block.MediaOffsetX, block.MediaOffsetY);
+        block.MediaOffsetX = clampedX;
+        block.MediaOffsetY = clampedY;
         ApplyMediaViewportTransform(element, block);
         MarkChanged();
     }
@@ -1674,6 +2058,133 @@ public sealed partial class StickyNoteWindow : WpfWindow
         catch
         {
         }
+    }
+
+    private void ScrollCardsByWheel(int wheelDelta)
+    {
+        var amount = Math.Max(36, Math.Abs(wheelDelta) / 120.0 * 56.0);
+        var next = wheelDelta > 0
+            ? Math.Max(0, _cardsScroller.VerticalOffset - amount)
+            : _cardsScroller.VerticalOffset + amount;
+        _cardsScroller.ScrollToVerticalOffset(next);
+    }
+
+    private static FrameworkElement? FindClippedViewportAncestor(DependencyObject? origin)
+    {
+        while (origin is not null)
+        {
+            if (origin is FrameworkElement element && element.ClipToBounds && element.ActualWidth > 1 && element.ActualHeight > 1)
+            {
+                return element;
+            }
+
+            origin = GetParentDependencyObject(origin);
+        }
+
+        return null;
+    }
+
+    private (double X, double Y) ClampMediaViewportOffsets(NoteBlock block, FrameworkElement element, double desiredX, double desiredY)
+    {
+        try
+        {
+            var zoom = block.MediaZoom is >= 0.25 and <= 4.0 ? block.MediaZoom : 1.0;
+            var elementWidth = element.ActualWidth > 1 ? element.ActualWidth : (double.IsNaN(element.Width) ? 0 : element.Width);
+            var elementHeight = element.ActualHeight > 1 ? element.ActualHeight : (double.IsNaN(element.Height) ? 0 : element.Height);
+            var viewport = FindClippedViewportAncestor(GetParentDependencyObject(element));
+            var viewportWidth = viewport?.ActualWidth > 1 ? viewport.ActualWidth : elementWidth;
+            var viewportHeight = viewport?.ActualHeight > 1 ? viewport.ActualHeight : elementHeight;
+            if (elementWidth <= 1 || elementHeight <= 1 || viewportWidth <= 1 || viewportHeight <= 1)
+            {
+                return (Math.Clamp(desiredX, -4000, 4000), Math.Clamp(desiredY, -4000, 4000));
+            }
+
+            var scaledWidth = elementWidth * zoom;
+            var scaledHeight = elementHeight * zoom;
+            var keepVisibleX = Math.Min(28.0, Math.Max(8.0, viewportWidth / 8.0));
+            var keepVisibleY = Math.Min(28.0, Math.Max(8.0, viewportHeight / 8.0));
+            var maxX = Math.Max(0, (scaledWidth + viewportWidth) / 2.0 - keepVisibleX);
+            var maxY = Math.Max(0, (scaledHeight + viewportHeight) / 2.0 - keepVisibleY);
+            return (Math.Clamp(desiredX, -maxX, maxX), Math.Clamp(desiredY, -maxY, maxY));
+        }
+        catch
+        {
+            return (Math.Clamp(desiredX, -4000, 4000), Math.Clamp(desiredY, -4000, 4000));
+        }
+    }
+
+    private bool PanMediaViewport(NoteBlock block, FrameworkElement element, double deltaX, double deltaY)
+    {
+        var (clampedX, clampedY) = ClampMediaViewportOffsets(block, element, block.MediaOffsetX + deltaX, block.MediaOffsetY + deltaY);
+        if (Math.Abs(clampedX - block.MediaOffsetX) < 0.01 && Math.Abs(clampedY - block.MediaOffsetY) < 0.01)
+        {
+            return false;
+        }
+
+        block.MediaOffsetX = clampedX;
+        block.MediaOffsetY = clampedY;
+        ApplyMediaViewportTransform(element, block);
+        MarkChanged();
+        return true;
+    }
+
+    private bool TryGetBlockFromVisual(DependencyObject? source, out NoteBlock? block)
+    {
+        while (source is not null)
+        {
+            if (source is Border border && border.Tag is Guid id)
+            {
+                block = _note.Blocks.FirstOrDefault(x => x.Id == id);
+                return block is not null;
+            }
+
+            source = GetParentDependencyObject(source);
+        }
+
+        block = null;
+        return false;
+    }
+
+    private bool IsInsideMediaViewportElement(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is FrameworkElement element && _mediaViewportElements.Values.Any(x => ReferenceEquals(x, element)))
+            {
+                return true;
+            }
+
+            source = GetParentDependencyObject(source);
+        }
+
+        return false;
+    }
+
+    private bool HandleHorizontalTiltUnderMouse(int delta)
+    {
+        var hit = InputHitTest(Mouse.GetPosition(this)) as DependencyObject;
+        if (!TryGetBlockFromVisual(hit, out var block) || block is null)
+        {
+            return false;
+        }
+
+        // Tilt wheels often emit a full 120-unit notch. Keep horizontal movement
+        // deliberately slow so fine positioning remains possible.
+        var amount = Math.Max(8, Math.Abs(delta) / 120.0 * 18.0);
+        var signed = delta > 0 ? amount : -amount;
+
+        if (block.Type == NoteBlockType.Url && _inlineBrowsers.TryGetValue(block.Id, out var browser) && block.BrowserInlineMode)
+        {
+            TryScrollInlineBrowser(browser, signed, 0);
+            return true;
+        }
+
+        if (_mediaViewportElements.TryGetValue(block.Id, out var element))
+        {
+            return PanMediaViewport(block, element, signed, 0);
+        }
+
+        return false;
     }
 
     private static bool TryGoBackInlineBrowser(WebView2? browser)
@@ -1746,7 +2257,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private static void ApplyMediaViewportTransform(FrameworkElement element, NoteBlock block)
     {
-        var zoom = block.MediaZoom is >= 0.25 and <= 6.0 ? block.MediaZoom : 1.0;
+        var zoom = block.MediaZoom is >= 0.25 and <= 4.0 ? block.MediaZoom : 1.0;
         var group = new TransformGroup();
         group.Children.Add(new ScaleTransform(zoom, zoom));
         group.Children.Add(new TranslateTransform(block.MediaOffsetX, block.MediaOffsetY));
@@ -1793,6 +2304,119 @@ public sealed partial class StickyNoteWindow : WpfWindow
     }
 
 
+    private WpfContextMenu BuildUnifiedEditorContextMenu()
+    {
+        return BuildUnifiedEditorFormattingMenu();
+    }
+
+    private void OnUnifiedEditorPreviewMouseWheel(object sender, MouseWheelEventArgs e)
+    {
+        if ((Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control)
+        {
+            // 通常ホイールはRichTextBox本来のスクロールへ任せる。
+            return;
+        }
+
+        HandleUnifiedTextCtrlWheel(e);
+    }
+
+    private void HandleUnifiedTextCtrlWheel(MouseWheelEventArgs e)
+    {
+        e.Handled = true;
+        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        {
+            CycleEditorFontColor(e.Delta);
+            return;
+        }
+
+        _pendingTextCtrlWheelDirection += e.Delta > 0 ? 1 : -1;
+        _activityLog.Write("Info", "TextCtrlWheel", "Queued", _note.Id,
+            detail: $"Delta={e.Delta}; Pending={_pendingTextCtrlWheelDirection}; Selection={_editor.HasSelection}; TextLength={_editor.Text.Length}");
+        if (_textCtrlWheelPending)
+        {
+            return;
+        }
+
+        _textCtrlWheelPending = true;
+        _ = Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(ApplyPendingTextCtrlWheel));
+    }
+
+    private void ApplyPendingTextCtrlWheel()
+    {
+        var direction = Math.Clamp(_pendingTextCtrlWheelDirection, -4, 4);
+        _pendingTextCtrlWheelDirection = 0;
+        _textCtrlWheelPending = false;
+        if (direction == 0 || !_editor.IsVisible || _textCtrlWheelFormatting)
+        {
+            return;
+        }
+
+        var started = DateTime.UtcNow;
+        try
+        {
+            _textCtrlWheelFormatting = true;
+            _suppressChange = true;
+            var fallback = _note.FontSize is >= 8 and <= 96 ? _note.FontSize : _editor.FontSize;
+            var hadSelection = _editor.HasSelection;
+            _activityLog.Write("Info", "TextCtrlWheel", "ApplyStart", _note.Id,
+                detail: $"Direction={direction}; Selection={hadSelection}; Fallback={fallback:0.##}");
+
+            var currentSize = _editor.GetSelectionOrBodyFontSize(fallback);
+            var newSize = Math.Clamp(currentSize + direction, 8, 96);
+            _editor.ApplySelectionOrBodyFontSize(newSize);
+            if (!hadSelection)
+            {
+                _note.FontSize = Math.Clamp(newSize, 8, 72);
+                _viewer.FontSize = _note.FontSize;
+            }
+
+            ScheduleTextCtrlWheelFormattingPersist();
+            _activityLog.Write("Info", "TextCtrlWheel", "ApplySuccess", _note.Id,
+                detail: $"NewSize={newSize:0.##}; ElapsedMs={(DateTime.UtcNow-started).TotalMilliseconds:0}");
+        }
+        catch (Exception ex)
+        {
+            _activityLog.Write("Error", "TextCtrlWheel", "ApplyFailed", _note.Id,
+                errorCode: ex.GetType().Name, detail: ex.ToString());
+        }
+        finally
+        {
+            _suppressChange = false;
+            _textCtrlWheelFormatting = false;
+        }
+
+        MarkChanged();
+    }
+
+    private void ScheduleTextCtrlWheelFormattingPersist()
+    {
+        _textCtrlWheelPersistTimer ??= new DispatcherTimer(DispatcherPriority.Background)
+        {
+            Interval = TimeSpan.FromMilliseconds(700)
+        };
+        _textCtrlWheelPersistTimer.Stop();
+        _textCtrlWheelPersistTimer.Tick -= PersistTextCtrlWheelFormatting;
+        _textCtrlWheelPersistTimer.Tick += PersistTextCtrlWheelFormatting;
+        _textCtrlWheelPersistTimer.Start();
+    }
+
+    private void PersistTextCtrlWheelFormatting(object? sender, EventArgs e)
+    {
+        _textCtrlWheelPersistTimer?.Stop();
+        try
+        {
+            _note.FormattedTextXamlPackage = _editor.SaveFormatting();
+            _activityLog.Write("Info", "TextCtrlWheel", "PersistSuccess", _note.Id,
+                detail: $"PackageLength={_note.FormattedTextXamlPackage?.Length ?? 0}");
+            MarkChanged();
+        }
+        catch (Exception ex)
+        {
+            _activityLog.Write("Error", "TextCtrlWheel", "PersistFailed", _note.Id,
+                errorCode: ex.GetType().Name, detail: ex.ToString());
+        }
+    }
+
     private void OnStickyPreviewMouseWheel(object sender, MouseWheelEventArgs e)
     {
         if ((Keyboard.Modifiers & ModifierKeys.Alt) == ModifierKeys.Alt)
@@ -1808,6 +2432,35 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
 
         var source = e.OriginalSource as DependencyObject;
+
+        // PreviewMouseWheelは親Windowから先にトンネルする。
+        // RichTextBox領域をここで先に処理し、従来のHandleBodyWheel/再描画へ流さない。
+        if (IsMouseInsideBodyArea(source))
+        {
+            HandleUnifiedTextCtrlWheel(e);
+            return;
+        }
+
+        // PreviewMouseWheel tunnels from the Window before the media element sees it.
+        // Route Ctrl+wheel directly to the active media viewport so it never falls
+        // through to card-font resizing.
+        if (TryGetBlockFromVisual(source, out var mediaBlock) && mediaBlock is not null)
+        {
+            if (mediaBlock.Type != NoteBlockType.Url && _mediaViewportElements.TryGetValue(mediaBlock.Id, out var mediaElement))
+            {
+                AdjustMediaZoom(mediaBlock, mediaElement, e.Delta);
+                e.Handled = true;
+                return;
+            }
+
+            if (mediaBlock.Type == NoteBlockType.Url && _inlineBrowsers.TryGetValue(mediaBlock.Id, out var browser))
+            {
+                AdjustBrowserZoom(mediaBlock, browser, e.Delta);
+                e.Handled = true;
+                return;
+            }
+        }
+
         if (IsMouseInsideTimestampArea(source))
         {
             HandleTimestampWheel(e);
@@ -1897,7 +2550,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
-        var current = _note.TimestampFontSize is >= 7 and <= 36 ? _note.TimestampFontSize : (_note.IsEditMode ? 13 : 9);
+        var current = _note.TimestampFontSize is >= 7 and <= 36 ? _note.TimestampFontSize : 10.8;
         _note.TimestampFontSize = Math.Clamp(current + (e.Delta > 0 ? 1.0 : -1.0), 7, 36);
         UpdateTimestampLabel();
         MarkChanged();
@@ -1962,10 +2615,50 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void OnWindowPreviewMouseDown(object sender, MouseButtonEventArgs e)
     {
+        UserInteracted?.Invoke(this, EventArgs.Empty);
+
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            // Selecting another sticky note must leave all other overlay-capable notes in
+            // clean display mode. This intentionally runs on note clicks only, so popups,
+            // color pickers and the shape-text dialog do not cancel the current edit mode.
+            foreach (var other in System.Windows.Application.Current.Windows.OfType<StickyNoteWindow>())
+            {
+                if (!ReferenceEquals(other, this)) other.LeaveOverlayEditingForOtherNoteSelection();
+            }
+        }
+
         if ((e.ChangedButton == MouseButton.XButton1 || e.ChangedButton == MouseButton.XButton2) &&
             TryHandleInlineBrowserMouseHistory(e.ChangedButton, e.OriginalSource as DependencyObject))
         {
             e.Handled = true;
+            return;
+        }
+
+        // Handle desktop multi-selection on the earliest Window preview event. Child editors,
+        // images and media surfaces may consume MouseLeftButtonDown, so the bubbling handler
+        // cannot be relied on for Ctrl+click. This also prevents header DragMove from winning
+        // before the Ctrl selection gesture is processed.
+        if (e.ChangedButton == MouseButton.Left &&
+            (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            _desktopSelectionClearPending = false;
+            _dragCandidate = false;
+            _dragMoved = false;
+            DesktopSelectionToggleRequested?.Invoke(this, EventArgs.Empty);
+            e.Handled = true;
+            return;
+        }
+
+        if (e.ChangedButton == MouseButton.Left)
+        {
+            // Delay normal-click clearing until mouse-up so a selected note can still begin a
+            // group drag without losing the other selected notes.
+            _desktopSelectionClearPending = true;
+        }
+
+        if (e.ChangedButton == MouseButton.Left && TryBeginHeaderDrag(e))
+        {
             return;
         }
 
@@ -1988,7 +2681,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -2047,12 +2740,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
     {
         while (source is not null)
         {
-            if (source is WpfTextBox)
+            if (source is WpfTextBox || source is RichTextBox)
             {
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
@@ -2067,10 +2760,75 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 return true;
             }
 
-            source = VisualTreeHelper.GetParent(source);
+            source = GetParentDependencyObject(source);
         }
 
         return false;
+    }
+
+    private static bool IsInteractiveHeaderElement(DependencyObject? source)
+    {
+        while (source is not null)
+        {
+            if (source is WpfButton || source is System.Windows.Controls.CheckBox || source is WpfTextBox || source is RichTextBox)
+            {
+                return true;
+            }
+
+            source = GetParentDependencyObject(source);
+        }
+
+        return false;
+    }
+
+    private bool TryBeginHeaderDrag(MouseButtonEventArgs e)
+    {
+        if (e.LeftButton != MouseButtonState.Pressed || IsInteractiveHeaderElement(e.OriginalSource as DependencyObject))
+        {
+            return false;
+        }
+
+        var point = e.GetPosition(_timestampGrid);
+        if (point.X < 0 || point.Y < 0 || point.X > _timestampGrid.ActualWidth || point.Y > _timestampGrid.ActualHeight)
+        {
+            return false;
+        }
+
+        _dragCandidate = false;
+        _dragMoved = false;
+        DesktopGroupDragStarted?.Invoke(this, EventArgs.Empty);
+        try
+        {
+            DragMove();
+            MarkChanged();
+            e.Handled = true;
+            return true;
+        }
+        catch (InvalidOperationException)
+        {
+            _dragCandidate = false;
+            _dragMoved = false;
+            return false;
+        }
+        finally
+        {
+            DesktopGroupDragCompleted?.Invoke(this, EventArgs.Empty);
+        }
+    }
+
+    private void OnStickyPreviewMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.ChangedButton != MouseButton.Left || (Keyboard.Modifiers & ModifierKeys.Control) == ModifierKeys.Control)
+        {
+            return;
+        }
+
+        if (_desktopSelectionClearPending && !_dragMoved)
+        {
+            DesktopSelectionClearRequested?.Invoke(this, EventArgs.Empty);
+            _desktopSelectionClearPending = false;
+            _dragCandidate = false;
+        }
     }
 
     private void OnStickyMouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -2080,11 +2838,23 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
-        if (_note.IsEditMode && IsTextInputElement(e.OriginalSource as DependencyObject))
+        if (IsOverlayInteractionSource(e.OriginalSource as DependencyObject))
         {
+            _dragCandidate = false;
             return;
         }
 
+        if (IsTextInputElement(e.OriginalSource as DependencyObject))
+        {
+            // Text selection/caret wins. The RichTextBox background margin remains a drag surface.
+            if (!ReferenceEquals(e.OriginalSource, _editor) || _editor.Selection is { IsEmpty: false })
+            {
+                DesktopSelectionClearRequested?.Invoke(this, EventArgs.Empty);
+                return;
+            }
+        }
+
+        _desktopSelectionClearPending = true;
         _dragStart = e.GetPosition(this);
         _dragCandidate = true;
         _dragMoved = false;
@@ -2108,7 +2878,13 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         _dragMoved = true;
         _dragCandidate = false;
+        if (_desktopSelectionClearPending && !_desktopMultiSelected)
+        {
+            DesktopSelectionClearRequested?.Invoke(this, EventArgs.Empty);
+        }
+        _desktopSelectionClearPending = false;
 
+        DesktopGroupDragStarted?.Invoke(this, EventArgs.Empty);
         try
         {
             DragMove();
@@ -2118,53 +2894,63 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             // ドラッグ開始タイミングによって失敗する場合は無視。
         }
+        finally
+        {
+            DesktopGroupDragCompleted?.Invoke(this, EventArgs.Empty);
+        }
 
         e.Handled = true;
     }
 
     private void OnStickyMouseLeftButtonUp(object sender, MouseButtonEventArgs e)
     {
+        if (_desktopSelectionClearPending && !_dragMoved)
+        {
+            DesktopSelectionClearRequested?.Invoke(this, EventArgs.Empty);
+        }
+        _desktopSelectionClearPending = false;
         _dragCandidate = false;
+    }
+
+    public void UpdateCloudSyncProgress(string state, int percent)
+    {
+        _note.CloudSyncState = state;
+        _note.CloudSyncProgressPercent = Math.Max(0, Math.Min(100, percent));
+        if (!Dispatcher.CheckAccess()) { Dispatcher.BeginInvoke(() => UpdateCloudSyncStatusDisplay()); return; }
+        UpdateCloudSyncStatusDisplay();
+    }
+
+    private void UpdateCloudSyncStatusDisplay()
+    {
+        if (_cloudSyncStatusLabel is null || _cloudSyncProgressBar is null) return;
+        _cloudSyncStatusLabel.Text = _note.CloudSyncState switch
+        {
+            "Waiting" => UiText.T("同期待ち", "Waiting"),
+            "Checking" => UiText.T("Drive接続確認中", "Checking Drive"),
+            "Preparing" => UiText.T("転送準備中", "Preparing"),
+            "Transferring" => UiText.T("転送中", "Transferring"),
+            "Completed" => UiText.T("同期済", "Synced"),
+            "UpdateWaiting" => UiText.T("更新待ち", "Update waiting"),
+            "Deleting" or "DeleteWaiting" => UiText.T("削除中", "Deleting"),
+            "ReconnectRequired" => UiText.T("Driveへ接続確認", "Reconnect Drive"),
+            "SizeExceeded" => UiText.T("上限サイズ超過", "Size exceeded"),
+            "Failed" => UiText.T("転送失敗", "Failed"),
+            "Offline" => UiText.T("オフライン", "Offline"),
+            "RetryWaiting" => UiText.T("再試行待ち", "Retry waiting"),
+            "Paused" => UiText.T("一時停止", "Paused"),
+            "Deleted" => UiText.T("同期対象外", "Not synced"),
+            _ => _note.CloudSyncEnabled ? UiText.T("同期待ち", "Waiting") : string.Empty
+        };
+        var active = _note.CloudSyncState is "Transferring" or "Preparing" or "Checking";
+        _cloudSyncProgressBar.Visibility = active ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _cloudSyncProgressBar.IsIndeterminate = active && _note.CloudSyncProgressPercent <= 0;
+        _cloudSyncProgressBar.Value = _note.CloudSyncProgressPercent;
     }
 
     private UIElement BuildHeader()
     {
-        var grid = new Grid { Height = 24 };
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        _modeLabel = new TextBlock
-        {
-            Text = "VIEW",
-            FontSize = 10,
-            FontWeight = FontWeights.SemiBold,
-            Foreground = new SolidColorBrush(WpfColor.FromArgb(170, 60, 50, 25)),
-            VerticalAlignment = WpfVerticalAlignment.Center
-        };
-        Grid.SetColumn(_modeLabel, 0);
-        grid.Children.Add(_modeLabel);
-
-        var editButton = MakeHeaderButton("✎", UiText.T("編集/閲覧を切り替えます", "Toggle edit/view mode"));
-        editButton.Click += (_, _) =>
-        {
-            if (_note.IsEditMode)
-            {
-                FlushToModel();
-            }
-            SetEditMode(!_note.IsEditMode);
-        };
-        Grid.SetColumn(editButton, 1);
-        grid.Children.Add(editButton);
-
-        grid.MouseLeftButtonDown += (_, e) =>
-        {
-            if (e.ClickCount == 1 && e.ButtonState == MouseButtonState.Pressed)
-            {
-                try { DragMove(); } catch { }
-            }
-        };
-
-        return grid;
+        _modeLabel = new TextBlock { Visibility = WpfVisibility.Collapsed };
+        return new Grid { Height = 0, Visibility = WpfVisibility.Collapsed };
     }
 
     private WpfButton MakeHeaderButton(string text, string tooltip)
@@ -2233,7 +3019,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void OnStickyRightButtonUp(object sender, MouseButtonEventArgs e)
     {
-        if (e.Handled)
+        if (e.Handled || IsOverlayInteractionSource(e.OriginalSource as DependencyObject))
         {
             return;
         }
@@ -2244,6 +3030,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void ShowNoteContextMenuWinForms()
     {
+        if ((SelectedNotesCountProvider?.Invoke() ?? 0) > 0)
+        {
+            ShowSelectedNotesContextMenuWinForms();
+            return;
+        }
+
         var menu = CreateDarkWinFormsMenu();
         AddWinFormsMenuTitle(menu, UiText.T("付箋メニュー", "Note menu"));
         menu.Items.Add(new WinFormsToolStripSeparator());
@@ -2271,7 +3063,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 WpfClipboard.SetText(selected);
             }
         }));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("イメージとしてコピー", "Copy as image"), CopyNoteNormalViewAsImage));
         menu.Items.Add(CreateWinFormsMenuItem("貼付け（Ctrl+V)", PasteFromClipboard));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("Keepへ貼付け", "Paste to Keep"), PasteNoteToGoogleKeep));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("Gmailへ貼付け", "Paste to Gmail"), PasteNoteToMail));
         menu.Items.Add(new WinFormsToolStripSeparator());
 
         menu.Items.Add(CreateWinFormsMenuItem("この付箋をキャプチャ（Ctrl+P)", CaptureThisNote));
@@ -2285,7 +3081,39 @@ public sealed partial class StickyNoteWindow : WpfWindow
         });
         topmost.Checked = _note.Topmost;
         menu.Items.Add(topmost);
+
+        var noteOpacityMenu = new WinFormsToolStripMenuItem(UiText.T("付箋透過度", "Note opacity"));
+        AddWinFormsMenuTitle(noteOpacityMenu, UiText.T("付箋透過度", "Note opacity"));
+        AddPerNoteOpacityItem(noteOpacityMenu, UiText.T("なし", "None"), 0);
+        noteOpacityMenu.DropDownItems.Add(new WinFormsToolStripSeparator());
+        for (var percent = 10; percent <= 90; percent += 10)
+        {
+            AddPerNoteOpacityItem(noteOpacityMenu, $"{percent}%", percent);
+        }
+        menu.Items.Add(noteOpacityMenu);
+
+        var stickySaverDisabled = CreateWinFormsMenuItem("付箋セーバーを無効", () =>
+        {
+            _note.StickySaverDisabled = !_note.StickySaverDisabled;
+            if (_note.StickySaverDisabled)
+            {
+                SetStickySaverVisualLevel(1.0);
+            }
+            else
+            {
+                UserInteracted?.Invoke(this, EventArgs.Empty);
+            }
+            MarkChanged();
+        });
+        stickySaverDisabled.Checked = _note.StickySaverDisabled;
+        stickySaverDisabled.CheckOnClick = false;
+        stickySaverDisabled.ToolTipText = UiText.T(
+            "チェックすると、この付箋だけ付箋セーバーの対象外になります。",
+            "When checked, this note is excluded from Sticky Saver.");
+        menu.Items.Add(stickySaverDisabled);
+
         menu.Items.Add(CreateWinFormsMenuItem("この付箋を非表示", Hide));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("この付箋のコピーを作る", "Duplicate this note"), () => NoteDuplicateRequested?.Invoke(this, EventArgs.Empty)));
         menu.Items.Add(new WinFormsToolStripSeparator());
 
         menu.Items.Add(CreateWinFormsMenuItem("添付元を開く", OpenAllExistingSources));
@@ -2299,9 +3127,41 @@ public sealed partial class StickyNoteWindow : WpfWindow
         BuildWinFormsFontMenu(fontMenu);
         menu.Items.Add(fontMenu);
 
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("図形追加", "Add shape layer"), AddShapeLayer));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("イメージ追加", "Add image"), AddOverlayImage));
+
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(CreateWinFormsMenuItem("この付箋を削除", () => NoteDeleteRequested?.Invoke(this, EventArgs.Empty)));
         ShowDarkWinFormsMenu(menu);
+    }
+
+    private void ShowSelectedNotesContextMenuWinForms()
+    {
+        var menu = CreateDarkWinFormsMenu();
+        AddWinFormsMenuTitle(menu, UiText.T("選択付箋", "Selected notes"));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を上端合わせ", "Align selected notes to top"), () => SelectedNotesCommandRequested?.Invoke("AlignTop")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を左端合わせ", "Align selected notes to left"), () => SelectedNotesCommandRequested?.Invoke("AlignLeft")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を右端合わせ", "Align selected notes to right"), () => SelectedNotesCommandRequested?.Invoke("AlignRight")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を下端合わせ", "Align selected notes to bottom"), () => SelectedNotesCommandRequested?.Invoke("AlignBottom")));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋幅合わせ", "Match selected note width"), () => SelectedNotesCommandRequested?.Invoke("MatchWidth")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋高さ合わせ", "Match selected note height"), () => SelectedNotesCommandRequested?.Invoke("MatchHeight")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("均等割", "Distribute evenly"), () => SelectedNotesCommandRequested?.Invoke("Distribute")));
+        ShowDarkWinFormsMenu(menu);
+    }
+
+    private void AddPerNoteOpacityItem(WinFormsToolStripMenuItem parent, string label, int percent)
+    {
+        var item = CreateWinFormsMenuItem(label, () =>
+        {
+            _note.ManualOpacityPercent = percent;
+            ApplyEffectiveNoteOpacity();
+            MarkChanged();
+        });
+        item.Checked = _note.ManualOpacityPercent == percent;
+        item.CheckOnClick = false;
+        parent.DropDownItems.Add(item);
     }
 
     private void BuildWinFormsNoteColorMenu(WinFormsToolStripMenuItem parent)
@@ -2560,6 +3420,252 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
     }
 
+    private string BuildNoteTextForExternalPaste()
+    {
+        return string.Join(Environment.NewLine, new[]
+        {
+            _note.TitleText,
+            _note.Text,
+            string.Join(Environment.NewLine, _note.OverlayItems
+                .Where(x => !string.IsNullOrWhiteSpace(x.Text))
+                .Select(x => x.Text)),
+            string.Join(Environment.NewLine, _note.Blocks.Select(GetPreferredDisplaySource))
+        }.Where(x => !string.IsNullOrWhiteSpace(x)));
+    }
+
+    private BitmapSource? CaptureNoteNormalViewBitmapSource()
+    {
+        var previousPanelVisibility = _layerModePanel.Visibility;
+        try
+        {
+            // Capture the note exactly as a non-editing note: all content layers at 100%,
+            // no layer toolbar or selection/editing chrome in the copied bitmap.
+            EnterOverlayDisplayMode();
+            _selectedOverlayId = null;
+            _layerModePanel.Visibility = Visibility.Collapsed;
+            UpdateLayout();
+            Dispatcher.Invoke(() => { }, DispatcherPriority.Render);
+
+            var handle = new WpfInteropWindowInteropHelper(this).Handle;
+            if (handle == IntPtr.Zero || !GetWindowRect(handle, out var rect) || rect.Width <= 0 || rect.Height <= 0)
+                return null;
+
+            using var bitmap = new DrawingBitmap(rect.Width, rect.Height);
+            using (var graphics = DrawingGraphics.FromImage(bitmap))
+                graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
+
+            var hBitmap = bitmap.GetHbitmap();
+            try
+            {
+                var source = System.Windows.Interop.Imaging.CreateBitmapSourceFromHBitmap(
+                    hBitmap,
+                    IntPtr.Zero,
+                    Int32Rect.Empty,
+                    BitmapSizeOptions.FromEmptyOptions());
+                source.Freeze();
+                return source;
+            }
+            finally
+            {
+                DeleteObject(hBitmap);
+            }
+        }
+        catch
+        {
+            return null;
+        }
+        finally
+        {
+            // Focus loss intentionally leaves the note in normal display mode. Restore only the
+            // toolbar visibility that belongs to that display state.
+            _layerModePanel.Visibility = previousPanelVisibility == Visibility.Visible && _note.OverlayItems.Count > 0
+                ? Visibility.Visible
+                : Visibility.Collapsed;
+            UpdateLayout();
+        }
+    }
+
+    private void CopyNoteNormalViewAsImage()
+    {
+        var source = CaptureNoteNormalViewBitmapSource();
+        if (source is null) return;
+        try { WpfClipboard.SetImage(source); } catch { }
+    }
+
+    private byte[]? CaptureNoteNormalViewPngBytes()
+    {
+        var source = CaptureNoteNormalViewBitmapSource();
+        if (source is null) return null;
+        try
+        {
+            var encoder = new PngBitmapEncoder();
+            encoder.Frames.Add(BitmapFrame.Create(source));
+            using var stream = new MemoryStream();
+            encoder.Save(stream);
+            return stream.ToArray();
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private async Task TryAutoPasteClipboardToForegroundAppAsync(int firstDelayMs = 2200)
+    {
+        try
+        {
+            await Task.Delay(firstDelayMs);
+            System.Windows.Forms.SendKeys.SendWait("^v");
+        }
+        catch
+        {
+            // Keep the clipboard contents available so manual Ctrl+V still works.
+        }
+    }
+
+    private void PasteNoteToGoogleKeep()
+    {
+        // Keep receives the current note as an image on the clipboard. After Keep is opened,
+        // try a single delayed Ctrl+V so the user usually gets the image pasted automatically.
+        CopyNoteNormalViewAsImage();
+
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://keep.google.com/") { UseShellExecute = true });
+            _ = TryAutoPasteClipboardToForegroundAppAsync();
+        }
+        catch
+        {
+            // The bitmap remains on the clipboard so the user can open Keep manually and paste it.
+        }
+    }
+
+    private async void PasteNoteToMail()
+    {
+        var gmail = new GmailDraftService();
+        if (!gmail.HasGmailComposeAuthorization)
+        {
+            var choice = WpfMessageBox.Show(
+                UiText.T(
+                    "Gmailへ画像付き下書きを作成するには、現在のGoogle DriveアカウントへGmail下書き権限を追加する必要があります。\n\n" +
+                    "Google Cloud側で次の準備をしてください。\n" +
+                    "1. Gmail APIを有効化\n" +
+                    "2. Google Auth Platform > Data Access で gmail.compose を追加\n\n" +
+                    "［はい］Google Cloud設定ページを開く\n" +
+                    "［いいえ］設定済みなので同じGoogleアカウントで再認証する\n" +
+                    "［キャンセル］中止",
+                    "To create a Gmail draft with the note image, Gmail draft permission must be added to the current Google Drive account.\n\n" +
+                    "Prepare Google Cloud first:\n" +
+                    "1. Enable the Gmail API\n" +
+                    "2. Add gmail.compose under Google Auth Platform > Data Access\n\n" +
+                    "Yes: open Google Cloud setup pages\n" +
+                    "No: settings are ready; re-authorize the same Google account\n" +
+                    "Cancel: stop"),
+                UiText.T("Gmail権限の設定", "Gmail permission setup"),
+                WpfMessageBoxButton.YesNoCancel,
+                WpfMessageBoxImage.Information);
+
+            if (choice == WpfMessageBoxResult.Cancel) return;
+            if (choice == WpfMessageBoxResult.Yes)
+            {
+                OpenGmailCloudSetupPages();
+                return;
+            }
+
+            try
+            {
+                await gmail.AuthorizeGmailAsync(CancellationToken.None);
+            }
+            catch (OperationCanceledException)
+            {
+                return;
+            }
+            catch (Exception ex)
+            {
+                WpfMessageBox.Show(
+                    UiText.T($"Gmail権限の再取得に失敗しました。\n\n{ex.Message}", $"Failed to re-authorize Gmail.\n\n{ex.Message}"),
+                    "MvSticky",
+                    WpfMessageBoxButton.OK,
+                    WpfMessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        var subject = string.IsNullOrWhiteSpace(_note.TitleText)
+            ? UiText.T("MvSticky付箋", "MvSticky note")
+            : _note.TitleText.Trim();
+        var body = BuildNoteTextForExternalPaste();
+        var hasVisualContent = _note.OverlayItems.Count > 0 || _note.Blocks.Any(x => x.Type == NoteBlockType.Image);
+        byte[]? png = null;
+        if (hasVisualContent)
+        {
+            png = CaptureNoteNormalViewPngBytes();
+            if (png is null || png.Length == 0)
+            {
+                WpfMessageBox.Show(
+                    UiText.T("付箋イメージを作成できませんでした。Gmail下書きは作成していません。", "Could not render the note image. No Gmail draft was created."),
+                    "MvSticky",
+                    WpfMessageBoxButton.OK,
+                    WpfMessageBoxImage.Warning);
+                return;
+            }
+        }
+
+        try
+        {
+            await gmail.CreateDraftAsync(subject, body, png, CancellationToken.None);
+            Process.Start(new ProcessStartInfo("https://mail.google.com/mail/u/0/#drafts") { UseShellExecute = true });
+            WpfMessageBox.Show(
+                hasVisualContent
+                    ? UiText.T("Gmailに文章＋付箋イメージの下書きを作成しました。\n送信は行っていません。Gmailで内容を確認してください。", "Created a Gmail draft containing the text and note image.\nNothing was sent. Review it in Gmail.")
+                    : UiText.T("Gmailに下書きを作成しました。\n送信は行っていません。Gmailで内容を確認してください。", "Created a Gmail draft.\nNothing was sent. Review it in Gmail."),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Information);
+        }
+        catch (GmailApiException ex) when (ex.StatusCode == System.Net.HttpStatusCode.Forbidden || ex.StatusCode == System.Net.HttpStatusCode.NotFound)
+        {
+            var choice = WpfMessageBox.Show(
+                UiText.T(
+                    "Gmail APIを利用できません。Google Cloud側でGmail APIまたはgmail.composeスコープが未設定の可能性があります。\n\nGoogle Cloud設定ページを開きますか？",
+                    "Gmail API is unavailable. Gmail API or the gmail.compose scope may not be configured in Google Cloud.\n\nOpen the Google Cloud setup pages?"),
+                UiText.T("Gmail API設定が必要です", "Gmail API setup required"),
+                WpfMessageBoxButton.YesNo,
+                WpfMessageBoxImage.Warning);
+            if (choice == WpfMessageBoxResult.Yes) OpenGmailCloudSetupPages();
+        }
+        catch (InvalidOperationException ex) when (ex.Message.Contains("Gmail下書き権限", StringComparison.Ordinal))
+        {
+            WpfMessageBox.Show(
+                UiText.T("Gmail権限が確認できません。もう一度［Gmailへ貼付け］を選び、同じGoogleアカウントでGmail権限を再取得してください。", "Gmail permission could not be confirmed. Choose Paste to Gmail again and re-authorize Gmail for the same Google account."),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Warning);
+        }
+        catch (Exception ex)
+        {
+            WpfMessageBox.Show(
+                UiText.T($"Gmail下書きの作成に失敗しました。\n\n{ex.Message}", $"Failed to create the Gmail draft.\n\n{ex.Message}"),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Error);
+        }
+    }
+
+    private static void OpenGmailCloudSetupPages()
+    {
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://console.cloud.google.com/apis/library/gmail.googleapis.com") { UseShellExecute = true });
+        }
+        catch { }
+        try
+        {
+            Process.Start(new ProcessStartInfo("https://console.cloud.google.com/auth/scopes") { UseShellExecute = true });
+        }
+        catch { }
+    }
+
     private void CaptureThisNote()
     {
         try
@@ -2735,7 +3841,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             AddWinFormsMenuTitle(menu, UiText.T("画像メディア", "Image media"));
             menu.Items.Add(new WinFormsToolStripSeparator());
-            menu.Items.Add(CreateWinFormsMenuItem("プレビュー／開く（Ctrl+O)", () => TryOpenPreview(block)));
+            menu.Items.Add(CreateWinFormsMenuItem("プレビュー／開く（Ctrl+O)", () => OpenImagePreviewExternally(block)));
 
             var ocrMenu = new WinFormsToolStripMenuItem(UiText.T("OCR", "OCR"));
             ocrMenu.DropDownItems.Add(CreateWinFormsMenuItem("OCRしてクリップボードへコピー", () => _ = OcrImageToClipboardAsync(block)));
@@ -2752,6 +3858,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
             AddFillNoteToggleMenuItem(menu, block);
             AddWinFormsMediaSizeSubmenu(menu, block, "表示メディアサイズ設定");
             menu.Items.Add(CreateWinFormsMenuItem("内部ブラウザ拡張機能を管理", () => OpenBrowserExtensionManager(block)));
+            menu.Items.Add(new WinFormsToolStripSeparator());
+            menu.Items.Add(CreateWinFormsMenuItem(UiText.T("図形編集モード", "Overlay edit mode"), () => EnableOverlayEditingFromImageBlock(block)));
             menu.Items.Add(new WinFormsToolStripSeparator());
             menu.Items.Add(CreateWinFormsMenuItem("このメディアを削除（Ctrl+Del)", () => DeleteMediaBlock(block)));
 
@@ -3279,9 +4387,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             BackColor = DrawingColor.FromArgb(32, 32, 34),
             ForeColor = DrawingColor.WhiteSmoke,
-            Font = new DrawingFont("Yu Gothic UI", 8.5f, DrawingFontStyle.Regular),
+            Font = new DrawingFont("Yu Gothic UI", 10.2f, DrawingFontStyle.Regular),
             ShowImageMargin = false,
-            ShowCheckMargin = false
+            ShowCheckMargin = true
         };
         menu.Renderer = new DarkToolStripRenderer();
         return menu;
@@ -3371,7 +4479,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     {
         menu.BackColor = DrawingColor.FromArgb(32, 32, 34);
         menu.ForeColor = DrawingColor.WhiteSmoke;
-        menu.Font = new DrawingFont("Yu Gothic UI", 8.5f, DrawingFontStyle.Regular);
+        menu.Font = new DrawingFont("Yu Gothic UI", 10.2f, DrawingFontStyle.Regular);
         menu.Renderer = new DarkToolStripRenderer();
         menu.Padding = new System.Windows.Forms.Padding(0);
         menu.Margin = new System.Windows.Forms.Padding(0);
@@ -3379,12 +4487,17 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         if (menu is System.Windows.Forms.ToolStripDropDownMenu dropDown)
         {
-            // 色チップがあるメニューだけImageMarginを残す。通常メニューは詰める。
-            var hasImages = dropDown.Items
-                .OfType<WinFormsToolStripMenuItem>()
-                .Any(x => x.Image is not null);
+            // 色チップがあるメニューだけImageMarginを残す。チェック項目を含む
+            // メニューでは、共通スタイル処理後も左側のチェック欄を維持する。
+            var menuItems = dropDown.Items.OfType<WinFormsToolStripMenuItem>().ToList();
+            var hasImages = menuItems.Any(x => x.Image is not null);
+            var hasCheckItems = menuItems.Any(x =>
+                x.Checked ||
+                x.CheckOnClick ||
+                string.Equals(x.Text, UiText.Translate("常に前面"), StringComparison.Ordinal) ||
+                string.Equals(x.Text, UiText.Translate("付箋セーバーを無効"), StringComparison.Ordinal));
             dropDown.ShowImageMargin = hasImages;
-            dropDown.ShowCheckMargin = false;
+            dropDown.ShowCheckMargin = hasCheckItems;
             dropDown.Padding = new System.Windows.Forms.Padding(0);
             dropDown.Margin = new System.Windows.Forms.Padding(0);
         }
@@ -3394,8 +4507,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
             item.BackColor = DrawingColor.FromArgb(32, 32, 34);
             var isTitle = Equals(item.Tag, "MvStickyMenuTitle");
             item.ForeColor = isTitle ? DrawingColor.FromArgb(255, 218, 120) : (item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166));
-            item.Font = new DrawingFont("Yu Gothic UI", 8.5f, isTitle || item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
-            item.Padding = new System.Windows.Forms.Padding(6, 2, 6, 2);
+            item.Font = new DrawingFont("Yu Gothic UI", 10.2f, isTitle || item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
+            item.Padding = new System.Windows.Forms.Padding(8, 4, 8, 4);
+            item.AutoSize = true;
             item.Margin = new System.Windows.Forms.Padding(0);
 
             if (item is WinFormsToolStripMenuItem menuItem && !isTitle)
@@ -3568,6 +4682,39 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             e.TextColor = Equals(e.Item.Tag, "MvStickyMenuTitle") ? DrawingColor.FromArgb(255, 218, 120) : (e.Item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166));
             base.OnRenderItemText(e);
+        }
+
+        protected override void OnRenderItemCheck(System.Windows.Forms.ToolStripItemImageRenderEventArgs e)
+        {
+            if (e.Item is not System.Windows.Forms.ToolStripMenuItem item || !item.Checked)
+            {
+                return;
+            }
+
+            var rect = e.ImageRectangle;
+            if (rect.Width <= 0 || rect.Height <= 0)
+            {
+                rect = new System.Drawing.Rectangle(4, Math.Max(2, (e.Item.Height - 18) / 2), 18, 18);
+            }
+
+            using var background = new DrawingSolidBrush(DrawingColor.FromArgb(54, 82, 138));
+            e.Graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            e.Graphics.FillEllipse(background, rect);
+
+            using var pen = new DrawingPen(DrawingColor.White, 2.2f)
+            {
+                StartCap = System.Drawing.Drawing2D.LineCap.Round,
+                EndCap = System.Drawing.Drawing2D.LineCap.Round,
+                LineJoin = System.Drawing.Drawing2D.LineJoin.Round
+            };
+            var x = rect.Left;
+            var y = rect.Top;
+            e.Graphics.DrawLines(pen, new[]
+            {
+                new DrawingPoint(x + 4, y + rect.Height / 2),
+                new DrawingPoint(x + 8, y + rect.Height - 5),
+                new DrawingPoint(x + rect.Width - 4, y + 4)
+            });
         }
 
         protected override void OnRenderSeparator(System.Windows.Forms.ToolStripSeparatorRenderEventArgs e)
@@ -3751,7 +4898,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     {
         var menu = new WpfContextMenu();
 
-        var copyAll = new WpfMenuItem { Header = "全文コピー" };
+        var copyAll = new WpfMenuItem { Header = UiText.T("全文コピー（Ctrl+A)", "Copy all (Ctrl+A)") };
         copyAll.Click += (_, _) =>
         {
             var text = string.Join(Environment.NewLine, new[]
@@ -3764,7 +4911,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         menu.Items.Add(copyAll);
 
-        var copySelected = new WpfMenuItem { Header = "選択をコピー" };
+        var copySelected = new WpfMenuItem { Header = UiText.T("選択をコピー（Ctrl+C)", "Copy selection (Ctrl+C)") };
         copySelected.Click += (_, _) =>
         {
             var selected = _editor.IsVisible ? _editor.SelectedText : string.Empty;
@@ -3779,9 +4926,28 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         menu.Items.Add(copySelected);
 
-        var paste = new WpfMenuItem { Header = "貼付け" };
+        var copyImage = new WpfMenuItem { Header = UiText.T("イメージとしてコピー", "Copy as image") };
+        copyImage.Click += (_, _) => CopyNoteNormalViewAsImage();
+        menu.Items.Add(copyImage);
+
+        var paste = new WpfMenuItem { Header = UiText.T("貼付け（Ctrl+V)", "Paste (Ctrl+V)") };
         paste.Click += (_, _) => PasteFromClipboard();
         menu.Items.Add(paste);
+        menu.Items.Add(new WpfSeparator());
+
+        var keepPaste = new WpfMenuItem { Header = UiText.T("Keepへ貼付け", "Paste to Keep") };
+        keepPaste.Click += (_, _) => PasteNoteToGoogleKeep();
+        menu.Items.Add(keepPaste);
+
+        var mailPaste = new WpfMenuItem { Header = UiText.T("Gmailへ貼付け", "Paste to Gmail") };
+        mailPaste.Click += (_, _) => PasteNoteToMail();
+        menu.Items.Add(mailPaste);
+        menu.Items.Add(new WpfSeparator());
+
+        var capture = new WpfMenuItem { Header = UiText.T("この付箋をキャプチャ（Ctrl+P)", "Capture this note (Ctrl+P)") };
+        capture.Click += (_, _) => CaptureThisNote();
+        menu.Items.Add(capture);
+        menu.Items.Add(new WpfSeparator());
 
         var topmost = new WpfMenuItem { Header = "常に前面", IsCheckable = true, IsChecked = _note.Topmost };
         topmost.Click += (_, _) =>
@@ -3795,6 +4961,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var hide = new WpfMenuItem { Header = "この付箋を非表示" };
         hide.Click += (_, _) => Hide();
         menu.Items.Add(hide);
+
+        var duplicate = new WpfMenuItem { Header = UiText.T("この付箋のコピーを作る", "Duplicate this note") };
+        duplicate.Click += (_, _) => NoteDuplicateRequested?.Invoke(this, EventArgs.Empty);
+        menu.Items.Add(duplicate);
 
         menu.Items.Add(new WpfSeparator());
 
@@ -4277,25 +5447,72 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return string.IsNullOrWhiteSpace(_note.CardFontColor) ? GetBodyFontColor() : _note.CardFontColor;
     }
 
+    private static string GetApplicationVersion()
+    {
+        var version = Assembly.GetExecutingAssembly()
+            .GetCustomAttribute<AssemblyInformationalVersionAttribute>()?
+            .InformationalVersion;
+
+        if (string.IsNullOrWhiteSpace(version))
+        {
+            version = Assembly.GetExecutingAssembly().GetName().Version?.ToString() ?? string.Empty;
+        }
+
+        if (!string.IsNullOrWhiteSpace(version))
+        {
+            var plusIndex = version.IndexOf('+');
+            if (plusIndex >= 0)
+            {
+                version = version[..plusIndex];
+            }
+
+            version = version.Trim();
+        }
+
+        return version ?? string.Empty;
+    }
+
+    private string BuildWindowTitle()
+    {
+        var version = GetApplicationVersion();
+        var versionText = string.IsNullOrWhiteSpace(version) ? string.Empty : $" v{version}";
+        var noteTitle = string.IsNullOrWhiteSpace(_note.TitleText)
+            ? UiText.T("付箋", "Note")
+            : _note.TitleText.Trim().Replace('\r', ' ').Replace('\n', ' ');
+        if (noteTitle.Length > 48)
+        {
+            noteTitle = noteTitle[..48] + "…";
+        }
+
+        var stamp = _note.UpdatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
+        return $"MvSticky{versionText} - {noteTitle} - {UiText.T("更新", "Updated")} {stamp}";
+    }
+
+    private void UpdateWindowTitle()
+    {
+        Title = BuildWindowTitle();
+    }
+
     private void UpdateTimestampLabel()
     {
         var stamp = _note.UpdatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
         var fillMediaMode = HasFillMediaBlock();
         var timestampSize = _note.TimestampFontSize is >= 7 and <= 36
             ? _note.TimestampFontSize
-            : (_note.IsEditMode ? 13 : 9);
+            : 10.8;
         if (fillMediaMode)
         {
             timestampSize = Math.Min(timestampSize, 10);
         }
 
-        _timestampLabel.Text = _note.IsEditMode ? "更新: " + stamp : stamp;
+        _timestampLabel.Text = stamp;
         _timestampLabel.FontSize = timestampSize;
         _timestampLabel.FontWeight = _note.IsEditMode ? FontWeights.SemiBold : FontWeights.Normal;
         _timestampLabel.Opacity = fillMediaMode ? 0.72 : _note.IsEditMode ? 1.0 : 0.82;
         _timestampLabel.Margin = fillMediaMode ? new Thickness(1, 0, 1, 1) : _note.IsEditMode ? new Thickness(2, 0, 2, 6) : new Thickness(2, 0, 2, 2);
         _timestampLabel.Foreground = MakeBrush(GetTimestampFontColor(), 255);
 
+        UpdateWindowTitle();
         UpdateAlarmStatusLabel();
     }
 
@@ -4421,16 +5638,14 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void OnEditorPreviewKeyDown(object sender, KeyEventArgs e)
     {
-        if (e.Key != Key.Enter) return;
-
-        if ((Keyboard.Modifiers & ModifierKeys.Shift) == ModifierKeys.Shift)
+        if (e.Key == Key.F5)
         {
+            RefreshCurrentNoteContent();
+            e.Handled = true;
             return;
         }
 
-        FlushToModel();
-        SetEditMode(false);
-        e.Handled = true;
+        // Enter is always a normal line break. Ctrl+Enter is intentionally left to RichTextBox as well.
     }
 
 
@@ -4442,7 +5657,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             VerticalAlignment = WpfVerticalAlignment.Stretch,
             Background = WpfBrushes.Transparent,
             Cursor = Cursors.SizeNESW,
-            ToolTip = UiText.T("左下をドラッグして付箋サイズを変更", "Drag the bottom-left corner to resize the note")
+            ToolTip = UiText.T("枠または左下をドラッグして付箋サイズを変更", "Drag the frame or bottom-left corner to resize the note")
         };
 
         double startLeft = 0;
@@ -4527,8 +5742,93 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return host;
     }
 
+    private bool IsFrameResizeEnabled()
+    {
+        return _note.IsEditMode || _isSelectedForResize;
+    }
+
+    private int GetResizeFramePixels()
+    {
+        var dpiScale = 1.0;
+        if (PresentationSource.FromVisual(this) is { CompositionTarget: not null } source)
+        {
+            dpiScale = source.CompositionTarget.TransformToDevice.M11;
+        }
+
+        return Math.Max(8, (int)Math.Round(ResizeFrameDip * dpiScale));
+    }
+
+    private int HitTestResizeFrame(IntPtr hwnd, IntPtr lParam)
+    {
+        if (!GetWindowRect(hwnd, out var rect) || rect.Width <= 0 || rect.Height <= 0)
+        {
+            return HtClient;
+        }
+
+        var x = GetSignedLoWord(lParam);
+        var y = GetSignedHiWord(lParam);
+        if (x < rect.Left || x > rect.Right || y < rect.Top || y > rect.Bottom)
+        {
+            return HtClient;
+        }
+
+        var frame = GetResizeFramePixels();
+        var topCommandAreaHeight = (int)Math.Round(44 * (PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice.M22 ?? 1.0));
+        var topCommandAreaWidth = (int)Math.Round(104 * (PresentationSource.FromVisual(this)?.CompositionTarget?.TransformToDevice.M11 ?? 1.0));
+        if (y <= rect.Top + topCommandAreaHeight && x >= rect.Right - topCommandAreaWidth)
+        {
+            // Keep the hide/delete/alarm buttons clickable. The rest of the frame remains resizable.
+            return HtClient;
+        }
+
+        var onLeft = x <= rect.Left + frame;
+        var onRight = x >= rect.Right - frame;
+        var onTop = y <= rect.Top + frame;
+        var onBottom = y >= rect.Bottom - frame;
+
+        if (onTop && onLeft) return HtTopLeft;
+        if (onTop && onRight) return HtTopRight;
+        if (onBottom && onLeft) return HtBottomLeft;
+        if (onBottom && onRight) return HtBottomRight;
+        if (onLeft) return HtLeft;
+        if (onRight) return HtRight;
+        if (onTop) return HtTop;
+        if (onBottom) return HtBottom;
+        return HtClient;
+    }
+
+    private static int GetSignedLoWord(IntPtr value)
+    {
+        return unchecked((short)((long)value & 0xffff));
+    }
+
+    private static int GetSignedHiWord(IntPtr value)
+    {
+        return unchecked((short)(((long)value >> 16) & 0xffff));
+    }
+
     private IntPtr HandleWindowResizeMessage(IntPtr hwnd, int message, IntPtr wParam, IntPtr lParam, ref bool handled)
     {
+        if (message == WmNcHitTest && IsFrameResizeEnabled())
+        {
+            var hit = HitTestResizeFrame(hwnd, lParam);
+            if (hit != HtClient)
+            {
+                handled = true;
+                return new IntPtr(hit);
+            }
+        }
+
+        if (message == WmMouseHWheel)
+        {
+            var delta = (short)((wParam.ToInt64() >> 16) & 0xFFFF);
+            if (HandleHorizontalTiltUnderMouse(delta))
+            {
+                handled = true;
+                return IntPtr.Zero;
+            }
+        }
+
         if (message == WmEnterSizeMove)
         {
             _isUserResizingWindow = true;
@@ -4576,37 +5876,27 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void SetEditMode(bool edit, bool focusEditor = true)
     {
-        _note.IsEditMode = edit;
-        var fillMediaMode = !edit && HasFillMediaBlock();
-        _viewer.Visibility = fillMediaMode || edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
-        _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _titleEditor.Text = _note.TitleText;
-        _titleViewer.Text = _note.TitleText;
-        _titleEditor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _titleViewer.Visibility = !fillMediaMode && !edit && !string.IsNullOrWhiteSpace(_note.TitleText) ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _viewer.Visibility = fillMediaMode ? WpfVisibility.Collapsed : edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
-        _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _modeLabel.Text = edit ? "EDIT  /  Enterで終了・Shift+Enterで改行" : "VIEW";
-        _modeLabel.Opacity = edit ? 0.95 : 0.0;
+        _note.IsEditMode = true;
+        _viewer.Visibility = WpfVisibility.Collapsed;
+        _editor.Visibility = HasFillMediaBlock() ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+        _titleEditor.Visibility = WpfVisibility.Collapsed;
+        _titleViewer.Visibility = WpfVisibility.Collapsed;
         UpdateVisualMode();
         UpdateTimestampLabel();
-
-        if (edit && focusEditor)
+        if (focusEditor && _editor.Visibility == WpfVisibility.Visible)
         {
             _editor.Focus();
             _editor.CaretIndex = _editor.Text.Length;
         }
-
-        MarkChanged();
     }
 
     private void UpdateVisualMode()
     {
-        var edit = _note.IsEditMode;
+        var edit = true;
         var fillMediaMode = HasFillMediaBlock();
         var selectedForResize = edit || _isSelectedForResize;
 
-        _header.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _header.Visibility = WpfVisibility.Collapsed;
         _resizeGrip.Visibility = selectedForResize ? WpfVisibility.Visible : WpfVisibility.Collapsed;
         _leftResizeGrip.Visibility = selectedForResize ? WpfVisibility.Visible : WpfVisibility.Collapsed;
         ApplyTextMediaRows(edit, fillMediaMode);
@@ -4624,10 +5914,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var alpha = (byte)Math.Clamp((edit ? 245 : 225) * (0.62 + panelOpacity * 0.38), 120, 255);
         _root.Background = MakeBrush(visualColor, alpha);
         _root.Opacity = 1.0;
-        _titleEditor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _titleViewer.Visibility = !fillMediaMode && !edit && !string.IsNullOrWhiteSpace(_note.TitleText) ? WpfVisibility.Visible : WpfVisibility.Collapsed;
-        _viewer.Visibility = fillMediaMode ? WpfVisibility.Collapsed : edit ? WpfVisibility.Collapsed : WpfVisibility.Visible;
-        _editor.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        _titleEditor.Visibility = WpfVisibility.Collapsed;
+        _titleViewer.Visibility = WpfVisibility.Collapsed;
+        _viewer.Visibility = WpfVisibility.Collapsed;
+        _editor.Visibility = fillMediaMode ? WpfVisibility.Collapsed : WpfVisibility.Visible;
         _alarmButton.Visibility = edit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
         _root.Effect = edit
             ? new DropShadowEffect
@@ -4639,7 +5929,24 @@ public sealed partial class StickyNoteWindow : WpfWindow
             }
             : null;
 
-        _cardsPanel.Margin = fillMediaMode ? new Thickness(0) : edit ? new Thickness(0, 4, 0, 0) : new Thickness(0, 0, 0, 0);
+        if (_desktopMultiSelected)
+        {
+            _root.BorderThickness = new Thickness(3);
+            _root.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(245, 255, 156, 32));
+            _root.Effect = new DropShadowEffect
+            {
+                BlurRadius = 14,
+                ShadowDepth = 0,
+                Opacity = 0.55,
+                Color = WpfColor.FromRgb(255, 156, 32)
+            };
+        }
+
+        _cardsPanel.Margin = fillMediaMode
+            ? new Thickness(0)
+            : edit
+                ? (ShouldMinimizeEmptyBodyTextArea(fillMediaMode) ? new Thickness(0) : new Thickness(0, 4, 0, 0))
+                : new Thickness(0, 0, 0, 0);
         UpdateCardsScrollerSizing(edit, fillMediaMode);
         UpdateAlarmStatusLabel();
         RenderCards();
@@ -4655,8 +5962,21 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return !string.IsNullOrWhiteSpace(_note.Text);
     }
 
+    private bool IsMediaDominantNote()
+    {
+        return _note.Blocks.Count > 0 && !HasBodyText();
+    }
+
+    private bool IsEffectiveFullDisplay(NoteBlock block)
+    {
+        return block.MediaFillNote || IsMediaDominantNote();
+    }
+
     private bool ShouldMinimizeEmptyBodyTextArea(bool fillMediaMode)
     {
+        // Media/browser-centric notes without body text should not reserve an empty
+        // editor strip above the preview area. The title is already shown as a media
+        // overlay, so keeping this row collapsed avoids the unwanted blank band.
         return !fillMediaMode && _note.Blocks.Count > 0 && !HasBodyText();
     }
 
@@ -4680,8 +6000,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var minimizeEmptyBody = ShouldMinimizeEmptyBodyTextArea(fillMediaMode);
         var useDisplaySplit = !edit && canSplit && _note.IsUserSized && useSavedSplit && !minimizeEmptyBody;
 
-        _splitterRow.Height = edit && canSplit ? new GridLength(8) : new GridLength(0);
-        _editPanelSplitter.Visibility = edit && canSplit ? WpfVisibility.Visible : WpfVisibility.Collapsed;
+        var showSplitter = edit && canSplit && !minimizeEmptyBody;
+        _splitterRow.Height = showSplitter ? new GridLength(8) : new GridLength(0);
+        _editPanelSplitter.Visibility = showSplitter ? WpfVisibility.Visible : WpfVisibility.Collapsed;
 
         if (fillMediaMode)
         {
@@ -4692,7 +6013,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
-        _textRow.MinHeight = edit || useDisplaySplit ? 36 : 0;
+        _textRow.MinHeight = minimizeEmptyBody ? 0 : (edit || useDisplaySplit ? 36 : 0);
         _cardsRow.MinHeight = canSplit && (edit || useDisplaySplit || minimizeEmptyBody) ? 44 : 0;
 
         if (edit)
@@ -4701,9 +6022,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
             {
                 if (minimizeEmptyBody)
                 {
-                    // 本文が空なら、編集モードでも本文入力欄を1行ぶんに抑える。
-                    // 既存の保存済み比率が大きくても、メディア領域を上へ寄せる。
-                    _textRow.Height = new GridLength(44);
+                    // 本文が空のメディア/ブラウザ付箋では、タイトルはメディア上の
+                    // オーバーレイで見せるため、空の本文行や区切り線を作らない。
+                    _textRow.Height = new GridLength(0);
                     _cardsRow.Height = new GridLength(1, GridUnitType.Star);
                 }
                 else if (useSavedSplit)
@@ -4753,9 +6074,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
         // Cards are constrained to the current note viewport. Overflow scrolls inside the note;
         // it must never increase Window.Width or Window.Height.
         _cardsScroller.MaxHeight = clientHeight;
-        _cardsScroller.VerticalScrollBarVisibility = hasCarousel && fillMediaMode
-            ? ScrollBarVisibility.Disabled
-            : ScrollBarVisibility.Auto;
+        _cardsScroller.VerticalScrollBarVisibility = ScrollBarVisibility.Hidden;
+        _cardsScroller.HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled;
 
         if (hasCarousel)
         {
@@ -5104,7 +6424,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         _note.Text = string.IsNullOrWhiteSpace(_note.Text) ? text : _note.Text + Environment.NewLine + text;
         _suppressChange = true;
-        _editor.Text = _note.Text;
+        _editor.Text = UnifiedNoteText.Combine(_note.TitleText, _note.Text);
         _viewer.Text = _note.Text;
         _suppressChange = false;
         return true;
@@ -5858,7 +7178,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private double GetBlockMediaWidth(NoteBlock block)
     {
         var max = GetMaxMediaWidth();
-        if (block.MediaFillNote)
+        if (IsEffectiveFullDisplay(block))
         {
             return GetFillMediaWidth();
         }
@@ -5870,7 +7190,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private double GetCarouselMediaFrameWidth(NoteBlock block)
     {
-        if (block.MediaFillNote)
+        if (IsEffectiveFullDisplay(block))
         {
             return GetFillMediaWidth();
         }
@@ -5882,7 +7202,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private double GetCarouselMediaFrameHeight(NoteBlock block, double defaultHeight)
     {
-        if (block.MediaFillNote)
+        if (IsEffectiveFullDisplay(block))
         {
             return GetBlockMediaHeight(block, defaultHeight);
         }
@@ -5915,7 +7235,22 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private double GetBlockMediaHeight(NoteBlock block, double defaultHeight)
     {
-        if (block.MediaFillNote)
+        if (block.Type == NoteBlockType.Url && block.MediaFillNote)
+        {
+            // In browser full-display mode the requested height includes the address bar.
+            // Reserve the timestamp row, bottom resize-grip row, borders and padding so the
+            // WebView2 HWND cannot cover the note's bottom frame or the resize control.
+            var measuredCardsHeight = _cardsScroller.ActualHeight;
+            if (measuredCardsHeight > 96)
+            {
+                return Math.Max(96, measuredCardsHeight - 2);
+            }
+
+            var noteHeight = ActualHeight > 0 ? ActualHeight : _note.Height;
+            return Math.Max(96, noteHeight - 62);
+        }
+
+        if (IsEffectiveFullDisplay(block))
         {
             var available = ActualHeight > 0 ? ActualHeight - 26 : _note.Height - 26;
             return Math.Max(160, available);
@@ -6013,6 +7348,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private bool HasFillMediaBlock()
     {
+        if (IsMediaDominantNote())
+        {
+            return true;
+        }
+
         if (_note.IsEditMode)
         {
             return false;
@@ -6040,9 +7380,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
     }
 
 
-    private UIElement? CreateFillMediaTitleOverlay(NoteBlock block)
+    private UIElement? CreateMediaTitleOverlay(NoteBlock block)
     {
-        if (!block.MediaFillNote || string.IsNullOrWhiteSpace(_note.TitleText))
+        var title = _note.TitleText?.Trim();
+        if (string.IsNullOrWhiteSpace(title))
         {
             return null;
         }
@@ -6058,7 +7399,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             IsHitTestVisible = false,
             Child = new TextBlock
             {
-                Text = _note.TitleText.Trim(),
+                Text = title,
                 Foreground = WpfBrushes.White,
                 FontSize = Math.Clamp(GetTitleFontSize(), 14, 30),
                 FontWeight = FontWeights.SemiBold,
@@ -6069,9 +7410,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
     }
 
-    private void AddFillMediaTitleOverlay(Panel panel, NoteBlock block, int columnSpan = 1)
+    private void AddMediaTitleOverlay(Panel panel, NoteBlock block, int columnSpan = 1)
     {
-        var overlay = CreateFillMediaTitleOverlay(block);
+        var overlay = CreateMediaTitleOverlay(block);
         if (overlay is null)
         {
             return;
@@ -6089,7 +7430,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     {
         var labels = new List<string>();
 
-        if (block.MediaFillNote)
+        if (IsEffectiveFullDisplay(block))
         {
             labels.Add("付箋内全表示");
         }
@@ -6124,7 +7465,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             }
         }
 
-        var compact = block.MediaFillNote;
+        var compact = IsEffectiveFullDisplay(block);
         return new Border
         {
             HorizontalAlignment = WpfHorizontalAlignment.Right,
@@ -6190,7 +7531,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var currentIndex = Math.Clamp(_note.MediaCarouselIndex, 0, mediaBlocks.Count - 1);
         var block = mediaBlocks[currentIndex];
         var isActive = _inlinePreviewBlockId == block.Id;
-        var compactFill = block.MediaFillNote && !_note.IsEditMode;
+        var compactFill = IsEffectiveFullDisplay(block);
 
         var border = new Border
         {
@@ -6206,61 +7547,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
 
         var root = new Grid();
-        root.RowDefinitions.Add(new RowDefinition { Height = compactFill ? new GridLength(24) : new GridLength(30) });
-        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-
-        var top = new Grid
-        {
-            Margin = compactFill ? new Thickness(0, 0, 0, 1) : new Thickness(0, 0, 0, 4)
-        };
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-        top.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(34) });
-
-        var prev = CreateCarouselArrowButton("◀", () => MoveMediaCarousel(-1));
-        Grid.SetColumn(prev, 0);
-        top.Children.Add(prev);
-
-        var displaySource = GetPreferredDisplaySource(block);
-        var title = string.IsNullOrWhiteSpace(block.Title) ? Path.GetFileName(displaySource) : block.Title;
-        if (!string.IsNullOrWhiteSpace(block.OriginalSource))
-        {
-            title = Path.GetFileName(block.OriginalSource);
-        }
-
-        var counter = new TextBlock
-        {
-            Text = $"{currentIndex + 1}/{mediaBlocks.Count}  {GetMediaKindLabel(block)}  {title}",
-            FontSize = compactFill ? 10 : Math.Max(10, GetCardFontSize() - 1),
-            FontWeight = FontWeights.SemiBold,
-            Foreground = MakeBrush(GetCardFontColor(), 255),
-            VerticalAlignment = WpfVerticalAlignment.Center,
-            TextTrimming = TextTrimming.CharacterEllipsis,
-            ToolTip = displaySource
-        };
-        Grid.SetColumn(counter, 1);
-        top.Children.Add(counter);
-
-        var next = CreateCarouselArrowButton("▶", () => MoveMediaCarousel(1));
-        Grid.SetColumn(next, 2);
-        top.Children.Add(next);
-
-        var listButton = CreateCarouselArrowButton("☷", () => ShowMediaCarouselListPopup(mediaBlocks));
-        listButton.ToolTip = UiText.T("格納メディアリスト", "Stored media list");
-        Grid.SetColumn(listButton, 3);
-        top.Children.Add(listButton);
-
-        var menuButton = CreateBlockMenuButton(block);
-        menuButton.Width = 30;
-        menuButton.Height = 23;
-        menuButton.Margin = new Thickness(0);
-        Grid.SetColumn(menuButton, 4);
-        top.Children.Add(menuButton);
-
-        Grid.SetRow(top, 0);
-        root.Children.Add(top);
 
         var defaultHeight = GetCarouselDefaultMediaHeight(block, isActive);
         var frameWidth = GetCarouselMediaFrameWidth(block);
@@ -6299,18 +7585,45 @@ public sealed partial class StickyNoteWindow : WpfWindow
             ? CreateMediaCarouselFrame(mediaBlocks, currentIndex, block, preview, frameWidth, frameHeight, thumbnailStripWidth, compactFill)
             : preview;
 
-        Grid.SetRow(mediaContent, 1);
-        root.Children.Add(mediaContent);
+        var contentHost = new Grid();
+        contentHost.Children.Add(mediaContent);
+
+        var overlayButtons = new StackPanel
+        {
+            Orientation = WpfOrientation.Horizontal,
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            Margin = new Thickness(0, 4, 4, 0)
+        };
+
+        var prev = CreateCarouselArrowButton("◀", () => MoveMediaCarousel(-1));
+        prev.ToolTip = UiText.T("前のメディア", "Previous media");
+        overlayButtons.Children.Add(prev);
+
+        var next = CreateCarouselArrowButton("▶", () => MoveMediaCarousel(1));
+        next.ToolTip = UiText.T("次のメディア", "Next media");
+        overlayButtons.Children.Add(next);
+
+        var listButton = CreateCarouselArrowButton("☷", () => ShowMediaCarouselListPopup(mediaBlocks));
+        listButton.ToolTip = UiText.T("格納メディアリスト", "Stored media list");
+        overlayButtons.Children.Add(listButton);
+
+        var menuButton = CreateBlockMenuButton(block);
+        menuButton.Width = 30;
+        menuButton.Height = 23;
+        menuButton.Margin = new Thickness(0);
+        overlayButtons.Children.Add(menuButton);
+
+        contentHost.Children.Add(overlayButtons);
+        root.Children.Add(contentHost);
 
         if (ShouldShowMediaSizeResizeGrip(block, previewElement))
         {
             var sizePanel = new StackPanel { Orientation = WpfOrientation.Vertical };
-            // 編集モードではプレビュー直下に既存の横幅/縦幅グリップを並べる。
-            root.Children.Remove(mediaContent);
-            sizePanel.Children.Add(mediaContent);
+            root.Children.Clear();
+            sizePanel.Children.Add(contentHost);
             sizePanel.Children.Add(CreateMediaWidthResizeGrip(block, previewElement!));
             sizePanel.Children.Add(CreateMediaHeightResizeGrip(block, previewElement!, 0));
-            Grid.SetRow(sizePanel, 1);
             root.Children.Add(sizePanel);
         }
 
@@ -6322,7 +7635,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            if (IsInsideButtonElement(e.OriginalSource as DependencyObject))
+            var originalSource = e.OriginalSource as DependencyObject;
+            if (IsInsideButtonElement(originalSource) || IsInsideMediaViewportElement(originalSource))
             {
                 return;
             }
@@ -6343,6 +7657,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseMove += (_, e) =>
         {
+            if (IsInsideMediaViewportElement(e.OriginalSource as DependencyObject))
+            {
+                return;
+            }
+
             if (_isMediaHeightResizing || _isMediaWidthResizing || _carouselThumbDragBlockId.HasValue || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
             {
                 return;
@@ -6368,10 +7687,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
             var source = e.OriginalSource as DependencyObject;
             if (IsInsideButtonElement(source) || IsInsidePlaybackControl(source))
             {
-                // Playback controls live inside the media card. Do not let their
-                // mouse-up bubble into the card click handler, otherwise the
-                // media card is opened/toggled a second time and may also reach
-                // unrelated attachment/duplicate handling paths.
                 _dragMoved = false;
                 _dragBlock = null;
                 e.Handled = true;
@@ -6438,30 +7753,37 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         var previewLayer = new Grid { ClipToBounds = true };
         previewLayer.Children.Add(preview);
-        var titleOverlay = CreateMediaCarouselTitleOverlay(mediaBlocks, currentIndex, frameWidth - thumbnailStripWidth, frameHeight);
-        previewLayer.Children.Add(titleOverlay);
+        Border? titleOverlay = null;
+        if (ShouldCreateMediaCarouselTitleOverlay(currentBlock))
+        {
+            titleOverlay = CreateMediaCarouselTitleOverlay(mediaBlocks, currentIndex, frameWidth - thumbnailStripWidth, frameHeight);
+            previewLayer.Children.Add(titleOverlay);
+        }
         Grid.SetColumn(previewLayer, 0);
         grid.Children.Add(previewLayer);
 
         var strip = CreateMediaCarouselThumbnailStrip(mediaBlocks, currentIndex, frameHeight, thumbnailStripWidth);
-        strip.MouseEnter += (_, _) => titleOverlay.Visibility = WpfVisibility.Visible;
-        strip.MouseLeave += (_, _) =>
+        if (titleOverlay is not null)
         {
-            Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+            strip.MouseEnter += (_, _) => titleOverlay.Visibility = WpfVisibility.Visible;
+            strip.MouseLeave += (_, _) =>
             {
-                if (!strip.IsMouseOver && !titleOverlay.IsMouseOver)
+                Dispatcher.BeginInvoke(DispatcherPriority.Background, new Action(() =>
+                {
+                    if (!strip.IsMouseOver && !titleOverlay.IsMouseOver)
+                    {
+                        titleOverlay.Visibility = WpfVisibility.Collapsed;
+                    }
+                }));
+            };
+            titleOverlay.MouseLeave += (_, _) =>
+            {
+                if (!strip.IsMouseOver)
                 {
                     titleOverlay.Visibility = WpfVisibility.Collapsed;
                 }
-            }));
-        };
-        titleOverlay.MouseLeave += (_, _) =>
-        {
-            if (!strip.IsMouseOver)
-            {
-                titleOverlay.Visibility = WpfVisibility.Collapsed;
-            }
-        };
+            };
+        }
         Grid.SetColumn(strip, 1);
         grid.Children.Add(strip);
 
@@ -6474,6 +7796,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
         frame.Child = grid;
         return frame;
     }
+
+    private static bool ShouldCreateMediaCarouselTitleOverlay(NoteBlock currentBlock)
+        => currentBlock.Type is NoteBlockType.Audio or NoteBlockType.Video;
 
     private Border CreateMediaCarouselTitleOverlay(IReadOnlyList<NoteBlock> mediaBlocks, int currentIndex, double previewWidth, double previewHeight)
     {
@@ -6490,7 +7815,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 CornerRadius = new CornerRadius(4),
                 BorderThickness = new Thickness(selected ? 3 : 0, 0, 0, 0),
                 BorderBrush = new SolidColorBrush(WpfColor.FromRgb(124, 255, 138)),
-                Background = new SolidColorBrush(selected ? WpfColor.FromArgb(115, 8, 90, 28) : WpfColor.FromArgb(36, 255, 255, 255)),
+                Background = new SolidColorBrush(selected ? WpfColor.FromArgb(92, 8, 90, 28) : WpfColor.FromArgb(20, 255, 255, 255)),
                 Cursor = Cursors.Hand,
                 ToolTip = title
             };
@@ -6514,7 +7839,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         var scroll = new ScrollViewer
         {
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Content = panel
         };
@@ -6531,8 +7856,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
             CornerRadius = new CornerRadius(8),
             BorderThickness = new Thickness(1),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(165, 255, 255, 255)),
-            Background = new SolidColorBrush(WpfColor.FromArgb(218, 12, 12, 16)),
-            Effect = new DropShadowEffect { BlurRadius = 10, ShadowDepth = 2, Opacity = 0.6 },
+            Background = new SolidColorBrush(WpfColor.FromArgb(128, 12, 12, 16)),
+            Effect = new DropShadowEffect { BlurRadius = 8, ShadowDepth = 2, Opacity = 0.35 },
             Child = scroll
         };
     }
@@ -6561,7 +7886,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Width = stripWidth,
             Height = frameHeight,
-            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Hidden,
             HorizontalScrollBarVisibility = ScrollBarVisibility.Disabled,
             Background = new SolidColorBrush(WpfColor.FromArgb(74, 20, 20, 24)),
             Padding = new Thickness(4, 4, 4, 4)
@@ -6819,7 +8144,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private UIElement BuildCard(NoteBlock block)
     {
-        var compactFill = block.MediaFillNote && !_note.IsEditMode;
+        var compactFill = IsEffectiveFullDisplay(block);
         var border = new Border
         {
             Margin = compactFill ? new Thickness(0) : _note.IsEditMode ? new Thickness(0, 4, 0, 0) : new Thickness(0, 2, 0, 0),
@@ -6836,36 +8161,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var grid = new Grid();
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
 
-        var displaySource = GetPreferredDisplaySource(block);
-        var title = string.IsNullOrWhiteSpace(block.Title) ? Path.GetFileName(displaySource) : block.Title;
-        if (!string.IsNullOrWhiteSpace(block.OriginalSource))
-        {
-            title = Path.GetFileName(block.OriginalSource);
-        }
-
-        var cardForeground = MakeBrush(GetCardFontColor(), 255);
-        var cardFontSize = GetCardFontSize();
         var textPanel = new StackPanel { Orientation = WpfOrientation.Vertical };
-        if (!compactFill)
-        {
-            textPanel.Children.Add(new TextBlock
-            {
-                Text = title,
-                FontSize = cardFontSize,
-                FontWeight = FontWeights.SemiBold,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = cardForeground
-            });
-            textPanel.Children.Add(new TextBlock
-            {
-                Text = displaySource,
-                FontSize = Math.Max(8, cardFontSize - 2),
-                Opacity = 0.7,
-                TextTrimming = TextTrimming.CharacterEllipsis,
-                Foreground = cardForeground,
-                Margin = new Thickness(0, 0, 0, 2)
-            });
-        }
 
         var heavyInlineUrl = block.Type == NoteBlockType.Url && IsHeavyInlineBrowserUrl(block.Source);
         if (block.Type == NoteBlockType.Url && heavyInlineUrl)
@@ -6929,7 +8225,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                     }
 
                     textPanel.Children.Add(addressBar);
-                    var addressReserve = (block.MediaFillNote ? 28 : 34) + 2;
+                    var addressReserve = (IsEffectiveFullDisplay(block) ? 28 : 34) + 2;
                     urlHeight = Math.Max(80, requestedUrlHeight - addressReserve);
                     mediaPreviewHeightOffset = requestedUrlHeight - urlHeight;
                 }
@@ -6972,7 +8268,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseLeftButtonDown += (_, e) =>
         {
-            if (IsInsideButtonElement(e.OriginalSource as DependencyObject))
+            var originalSource = e.OriginalSource as DependencyObject;
+            if (IsInsideButtonElement(originalSource) || IsInsideMediaViewportElement(originalSource))
             {
                 return;
             }
@@ -6993,6 +8290,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         border.PreviewMouseMove += (_, e) =>
         {
+            if (IsInsideMediaViewportElement(e.OriginalSource as DependencyObject))
+            {
+                return;
+            }
+
             if (_isMediaHeightResizing || _isMediaWidthResizing || _carouselThumbDragBlockId.HasValue || _dragBlock != block || e.LeftButton != MouseButtonState.Pressed)
             {
                 return;
@@ -7059,7 +8361,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
     {
         return _note.IsEditMode &&
                mediaPreviewElement is not null &&
-               !block.MediaFillNote &&
+               !IsEffectiveFullDisplay(block) &&
+               !IsMediaDominantNote() &&
                IsResizableMedia(block);
     }
 
@@ -7175,7 +8478,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Height = 10,
             MinHeight = 10,
-            Margin = new Thickness(0, 3, 0, 0),
+            Margin = new Thickness(0),
             CornerRadius = new CornerRadius(4),
             Background = new SolidColorBrush(WpfColor.FromArgb(125, 72, 72, 78)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(130, 255, 255, 255)),
@@ -7846,7 +9149,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 Height = previewHeight,
                 MinHeight = Math.Min(120, previewHeight),
                 MaxHeight = previewHeight,
-                Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+                Margin = new Thickness(0),
                 ClipToBounds = true
             };
 
@@ -7873,7 +9176,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
             root.Children.Add(CreateBadge("🎨", WpfColor.FromArgb(230, 255, 255, 255), WpfColor.FromArgb(230, 25, 25, 25)));
             root.Children.Add(CreateMediaModeBadge(block));
-            AddFillMediaTitleOverlay(root, block);
+            AddMediaTitleOverlay(root, block);
             return root;
         }
         catch
@@ -7890,7 +9193,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Width = previewWidth,
             Height = previewHeight,
-            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            Margin = new Thickness(0),
             CornerRadius = new CornerRadius(block.MediaFillNote ? 2 : 5),
             Background = new SolidColorBrush(WpfColor.FromRgb(33, 34, 38)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(120, 255, 255, 255)),
@@ -7936,7 +9239,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var modeBadge = CreateMediaModeBadge(block);
         Grid.SetColumnSpan(modeBadge, 3);
         grid.Children.Add(modeBadge);
-        AddFillMediaTitleOverlay(grid, block, 3);
+        AddMediaTitleOverlay(grid, block, 3);
 
         root.Child = grid;
         return root;
@@ -8069,7 +9372,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Width = previewWidth,
             Height = previewHeight,
-            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
+            Margin = new Thickness(0),
             CornerRadius = new CornerRadius(block.MediaFillNote ? 2 : 5),
             Background = new SolidColorBrush(WpfColor.FromArgb(135, 255, 255, 255)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 0, 0, 0)),
@@ -8114,7 +9417,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
 
         grid.Children.Add(CreateMediaModeBadge(block));
-        AddFillMediaTitleOverlay(grid, block);
+        AddMediaTitleOverlay(grid, block);
         ApplyMediaViewportTransform(grid, block);
         AttachMediaViewportHandlers(grid, block, isBrowser: false);
 
@@ -8311,7 +9614,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Width = width,
             Height = height,
-            Margin = new Thickness(0, 3, 0, 0),
+            Margin = new Thickness(0),
             Padding = new Thickness(12),
             CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
@@ -8372,22 +9675,23 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
         }
 
+        var effectiveFullDisplay = IsEffectiveFullDisplay(block);
         var root = new Border
         {
             Width = previewWidth,
             Height = height,
-            Margin = block.MediaFillNote ? new Thickness(0) : new Thickness(0, 4, 0, 0),
-            CornerRadius = new CornerRadius(block.MediaFillNote ? 0 : 5),
-            Background = block.MediaFillNote
+            Margin = new Thickness(0),
+            CornerRadius = new CornerRadius(effectiveFullDisplay ? 0 : 5),
+            Background = effectiveFullDisplay
                 ? WpfBrushes.Transparent
                 : new SolidColorBrush(WpfColor.FromArgb(120, 255, 255, 255)),
             BorderBrush = new SolidColorBrush(WpfColor.FromArgb(80, 0, 0, 0)),
-            BorderThickness = block.MediaFillNote ? new Thickness(0) : new Thickness(1),
+            BorderThickness = effectiveFullDisplay ? new Thickness(0) : new Thickness(1),
             ClipToBounds = true
         };
 
-        var grid = new Grid();
-        var footerHeight = block.MediaFillNote || inlinePreview ? 0 : 42;
+        var grid = new Grid { ClipToBounds = true };
+        var footerHeight = effectiveFullDisplay || inlinePreview ? 0 : 42;
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(Math.Max(80, height - footerHeight)) });
         grid.RowDefinitions.Add(new RowDefinition { Height = footerHeight > 0 ? GridLength.Auto : new GridLength(0) });
 
@@ -8462,7 +9766,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
 
         grid.Children.Add(CreateMediaModeBadge(block));
-        AddFillMediaTitleOverlay(grid, block);
+        AddMediaTitleOverlay(grid, block);
 
         root.Child = grid;
         return root;
@@ -8535,6 +9839,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             Width = previewWidth,
             Height = height,
+            MaxWidth = previewWidth,
+            MaxHeight = height,
             Background = new SolidColorBrush(WpfColor.FromRgb(24, 26, 30)),
             ClipToBounds = true
         };
@@ -8608,7 +9914,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private UIElement CreateInlineBrowserAddressBar(NoteBlock block)
     {
-        var compact = block.MediaFillNote;
+        var compact = IsEffectiveFullDisplay(block);
         var bar = new Grid
         {
             Background = new SolidColorBrush(WpfColor.FromArgb(245, 18, 19, 24)),
@@ -9484,41 +10790,97 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return ext is ".mp4" or ".mkv" or ".mov" or ".avi" or ".webm" or ".wmv" or ".m4v";
     }
 
-    private static bool TryStartExternalPreview(string source)
+    private IReadOnlyList<string> GetImagePreviewPaths(NoteBlock currentBlock)
     {
-        foreach (var exe in FindExternalPreviewExecutables())
+        var ordered = new List<string>();
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+        void AddIfReadable(NoteBlock block)
         {
-            try
+            if (TryResolveReadableMediaSource(block, out var path, out _) && seen.Add(path))
             {
-                Process.Start(new ProcessStartInfo
-                {
-                    FileName = exe,
-                    Arguments = QuoteArgument(source),
-                    UseShellExecute = false
-                });
-                return true;
-            }
-            catch
-            {
-                // 次候補を試す。
+                ordered.Add(path);
             }
         }
 
-        foreach (var name in new[] { "ExpHover.exe", "HoverPreview.exe", "MvHover.exe", "MvHoverPreview.exe" })
+        AddIfReadable(currentBlock);
+        foreach (var block in _note.Blocks.Where(x => x.Type == NoteBlockType.Image && x.Id != currentBlock.Id))
+        {
+            AddIfReadable(block);
+        }
+
+        return ordered;
+    }
+
+    private void OpenImagePreviewExternally(NoteBlock currentBlock)
+    {
+        if (!TryResolveReadableMediaSource(currentBlock, out var currentPath, out var diagnostic))
+        {
+            ShowMediaAccessError(new[] { $"{GetCarouselDisplayTitle(currentBlock)}: {diagnostic}" });
+            return;
+        }
+
+        var sources = GetImagePreviewPaths(currentBlock);
+        if (sources.Count == 0)
+        {
+            ShowMediaAccessError(new[] { $"{GetCarouselDisplayTitle(currentBlock)}: FileNotFound" });
+            return;
+        }
+
+        if (TryStartExternalPreview(sources))
+        {
+            return;
+        }
+
+        OpenSource(currentPath);
+    }
+
+    private static bool TryStartExternalPreview(string source)
+        => TryStartExternalPreview(new[] { source });
+
+    private static bool TryStartExternalPreview(IReadOnlyList<string> sources)
+    {
+        if (sources.Count == 0)
+        {
+            return false;
+        }
+
+        var candidates = FindExternalPreviewExecutables()
+            .Concat(new[] { "ExpHover.exe", "HoverPreview.exe", "MvHover.exe", "MvHoverPreview.exe" })
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToList();
+
+        if (TryStartExternalPreviewCandidates(candidates, sources))
+        {
+            return true;
+        }
+
+        // 複数引数を受け取れない/起動に失敗する旧プレビュー実装向けに、現在画像1枚だけで再試行する。
+        return sources.Count > 1 && TryStartExternalPreviewCandidates(candidates, new[] { sources[0] });
+    }
+
+    private static bool TryStartExternalPreviewCandidates(IEnumerable<string> candidates, IReadOnlyList<string> sources)
+    {
+        foreach (var exe in candidates)
         {
             try
             {
-                Process.Start(new ProcessStartInfo
+                var startInfo = new ProcessStartInfo
                 {
-                    FileName = name,
-                    Arguments = QuoteArgument(source),
-                    UseShellExecute = true
-                });
+                    FileName = exe,
+                    UseShellExecute = false
+                };
+                foreach (var source in sources)
+                {
+                    startInfo.ArgumentList.Add(source);
+                }
+
+                Process.Start(startInfo);
                 return true;
             }
             catch
             {
-                // PATHに無い/起動できない場合は通常Openへフォールバック。
+                // 次候補を試す。ArgumentListを使うため空白、日本語、括弧、&を個別引数として保持できる。
             }
         }
 
@@ -9591,11 +10953,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
             .Where(File.Exists)
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToList();
-    }
-
-    private static string QuoteArgument(string value)
-    {
-        return "\"" + value.Replace("\"", "\\\"") + "\"";
     }
 
     private static string GetIcon(NoteBlockType type) => type switch
@@ -9693,8 +11050,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
             CaptureEditPanelSplitFromActuals();
         }
 
-        _note.TitleText = _titleEditor.Text;
-        _note.Text = _editor.Text;
+        var unifiedParts = UnifiedNoteText.Split(_editor.Text);
+        _note.TitleText = unifiedParts.Title;
+        _note.Text = unifiedParts.Body;
+        _note.FormattedTextXamlPackage = _editor.SaveFormatting();
         _note.Left = Left;
         _note.Top = Top;
         _note.Width = Width;
@@ -9710,4 +11069,19 @@ public sealed partial class StickyNoteWindow : WpfWindow
         UpdateTimestampLabel();
         NoteChanged?.Invoke(this, EventArgs.Empty);
     }
+    public void RefreshFromModel()
+    {
+        RenderCards();
+        RenderOverlayItems();
+        _suppressChange = true;
+        _viewer.Text = _note.Text;
+        _editor.Text = UnifiedNoteText.Combine(_note.TitleText, _note.Text);
+        if (!_editor.TryLoadFormatting(_note.FormattedTextXamlPackage))
+        {
+            _editor.ApplyTitleDefaults(GetTitleFontSize(), MakeBrush(GetTitleFontColor(), 255));
+        }
+        _editor.ResetUndoHistory();
+        _suppressChange = false;
+    }
+
 }

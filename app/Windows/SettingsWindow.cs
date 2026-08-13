@@ -1,301 +1,229 @@
 using System;
 using System.Globalization;
+using System.Threading;
+using System.Threading.Tasks;
+using MvSticky.Cloud;
 using MvSticky.Models;
-using WpfBrush = System.Windows.Media.Brush;
-using WpfButton = System.Windows.Controls.Button;
-using WpfColor = System.Windows.Media.Color;
-using WpfComboBox = System.Windows.Controls.ComboBox;
-using WpfGrid = System.Windows.Controls.Grid;
-using WpfHorizontalAlignment = System.Windows.HorizontalAlignment;
-using WpfLabel = System.Windows.Controls.Label;
-using WpfMessageBox = System.Windows.MessageBox;
-using WpfResizeMode = System.Windows.ResizeMode;
-using WpfSolidColorBrush = System.Windows.Media.SolidColorBrush;
-using WpfStackPanel = System.Windows.Controls.StackPanel;
-using WpfTextBox = System.Windows.Controls.TextBox;
-using WpfTextBlock = System.Windows.Controls.TextBlock;
-using WpfThickness = System.Windows.Thickness;
-using WpfVerticalAlignment = System.Windows.VerticalAlignment;
-using WpfWindow = System.Windows.Window;
-using WpfWindowStartupLocation = System.Windows.WindowStartupLocation;
-using WpfWindowStyle = System.Windows.WindowStyle;
-using WpfColumnDefinition = System.Windows.Controls.ColumnDefinition;
-using WpfRowDefinition = System.Windows.Controls.RowDefinition;
-using WpfGridLength = System.Windows.GridLength;
-using WpfGridUnitType = System.Windows.GridUnitType;
-using WpfOrientation = System.Windows.Controls.Orientation;
-using WinFormsColorDialog = System.Windows.Forms.ColorDialog;
-using WinFormsDialogResult = System.Windows.Forms.DialogResult;
-using DrawingColor = System.Drawing.Color;
 using MvSticky.Services;
+using System.Windows;
+using System.Windows.Controls;
+using System.Windows.Media;
+using Forms = System.Windows.Forms;
+using DrawingColor = System.Drawing.Color;
 
 namespace MvSticky.Windows;
 
-public sealed class SettingsWindow : WpfWindow
+public sealed class SettingsWindow : Window
 {
     private readonly AppSettings _settings;
-    private readonly WpfTextBox _widthBox;
-    private readonly WpfTextBox _heightBox;
-    private readonly WpfComboBox _fontFamilyBox;
-    private readonly WpfTextBox _fontSizeBox;
-    private readonly WpfTextBox _fontColorBox;
+    private readonly ICloudTransferService _cloudService;
+    private readonly Action _saveSettings;
+    private readonly TextBox _widthBox;
+    private readonly TextBox _heightBox;
+    private readonly ComboBox _fontFamilyBox;
+    private readonly TextBox _fontSizeBox;
+    private readonly TextBox _fontColorBox;
+    private readonly TextBox _stickySaverMinutesBox;
+    private readonly ComboBox _stickySaverOpacityBox;
+    private readonly CheckBox _cloudEnabled;
+    private readonly TextBlock _accountText;
+    private readonly CheckBox _includeImages;
+    private readonly CheckBox _includeDocuments;
+    private readonly CheckBox _includeAudio;
+    private readonly CheckBox _includeVideo;
+    private readonly CheckBox _includeOther;
+    private readonly CheckBox _includePwaPreview;
+    private readonly TextBox _limitBox;
 
-    private static readonly WpfBrush WindowBackground = new WpfSolidColorBrush(WpfColor.FromRgb(24, 24, 28));
-    private static readonly WpfBrush MainForeground = new WpfSolidColorBrush(WpfColor.FromRgb(238, 238, 242));
-    private static readonly WpfBrush SubForeground = new WpfSolidColorBrush(WpfColor.FromRgb(180, 184, 198));
-    private static readonly WpfBrush InputBackground = new WpfSolidColorBrush(WpfColor.FromRgb(18, 19, 24));
-    private static readonly WpfBrush PanelBorder = new WpfSolidColorBrush(WpfColor.FromRgb(86, 88, 104));
-    private static readonly WpfBrush ButtonBackground = new WpfSolidColorBrush(WpfColor.FromRgb(38, 40, 48));
-    private static readonly WpfBrush InputComboForeground = new WpfSolidColorBrush(WpfColor.FromRgb(20, 20, 24));
+    private static readonly Brush WindowBackground = new SolidColorBrush(Color.FromRgb(24, 24, 28));
+    private static readonly Brush MainForeground = new SolidColorBrush(Color.FromRgb(238, 238, 242));
+    private static readonly Brush SubForeground = new SolidColorBrush(Color.FromRgb(180, 184, 198));
+    private static readonly Brush InputBackground = new SolidColorBrush(Color.FromRgb(18, 19, 24));
+    private static readonly Brush PanelBorder = new SolidColorBrush(Color.FromRgb(86, 88, 104));
+    private static readonly Brush ButtonBackground = new SolidColorBrush(Color.FromRgb(38, 40, 48));
 
-    public SettingsWindow(AppSettings settings)
+    public SettingsWindow(AppSettings settings, ICloudTransferService cloudService, Action saveSettings)
     {
         _settings = settings;
-
-        Title = "MvSticky 設定";
-        Width = 430;
-        Height = 330;
-        WindowStartupLocation = WpfWindowStartupLocation.CenterScreen;
-        WindowStyle = WpfWindowStyle.SingleBorderWindow;
-        ResizeMode = WpfResizeMode.NoResize;
+        _cloudService = cloudService;
+        _saveSettings = saveSettings;
+        Title = UiText.T("MvSticky 設定", "MvSticky Settings");
+        Width = 580;
+        Height = 590;
+        MinWidth = 520;
+        MinHeight = 500;
+        WindowStartupLocation = WindowStartupLocation.CenterScreen;
         Background = WindowBackground;
         Foreground = MainForeground;
-
-        var root = new WpfStackPanel
-        {
-            Margin = new WpfThickness(16),
-            Background = WindowBackground
-        };
 
         _widthBox = CreateTextBox(_settings.DefaultNoteWidth.ToString(CultureInfo.InvariantCulture));
         _heightBox = CreateTextBox(_settings.DefaultNoteHeight.ToString(CultureInfo.InvariantCulture));
         _fontFamilyBox = CreateFontComboBox(_settings.DefaultFontFamily);
         _fontSizeBox = CreateTextBox(_settings.DefaultFontSize.ToString(CultureInfo.InvariantCulture));
         _fontColorBox = CreateTextBox(_settings.DefaultFontColor);
+        _stickySaverMinutesBox = CreateTextBox(Math.Clamp(_settings.StickySaverIdleMinutes, 1, 1440).ToString(CultureInfo.InvariantCulture));
+        _stickySaverOpacityBox = CreateStickySaverOpacityComboBox(Math.Clamp(_settings.StickySaverOpacityPercent, 10, 90));
+        _cloudEnabled = CreateCheckBox(UiText.T("Cloud転送をする", "Enable Cloud transfer"), _settings.CloudTransferEnabled);
+        _accountText = new TextBlock { Text = string.IsNullOrWhiteSpace(_settings.CloudAccountDisplayName) ? UiText.T("未ログイン", "Not signed in") : _settings.CloudAccountDisplayName, Foreground = MainForeground, VerticalAlignment = VerticalAlignment.Center };
+        _includeImages = CreateCheckBox(UiText.T("画像", "Images"), _settings.CloudIncludeImages);
+        _includeDocuments = CreateCheckBox(UiText.T("PDF・ドキュメント", "PDF and documents"), _settings.CloudIncludeDocuments);
+        _includeAudio = CreateCheckBox(UiText.T("音声", "Audio"), _settings.CloudIncludeAudio);
+        _includeVideo = CreateCheckBox(UiText.T("動画", "Video"), _settings.CloudIncludeVideo);
+        _includeOther = CreateCheckBox(UiText.T("その他の添付ファイル", "Other attachments"), _settings.CloudIncludeOtherMedia);
+        _includePwaPreview = CreateCheckBox(UiText.T("PWA用の付箋プレビューを転送する", "Transfer sticky previews for PWA"), _settings.CloudIncludePwaPreview);
+        _limitBox = CreateTextBox(Math.Clamp(_settings.CloudTransferLimitMb, 1, 256).ToString(CultureInfo.InvariantCulture));
 
-        root.Children.Add(CreateRow("既定の付箋幅", _widthBox));
-        root.Children.Add(CreateRow("既定の付箋高さ", _heightBox));
-        root.Children.Add(CreateRow("既定フォント", _fontFamilyBox));
-        root.Children.Add(CreateRow("既定フォントサイズ", _fontSizeBox));
-        root.Children.Add(CreateRow("既定フォント色", CreateColorPickerEditor(_fontColorBox)));
+        var root = new DockPanel { Margin = new Thickness(14) };
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, HorizontalAlignment = HorizontalAlignment.Right, Margin = new Thickness(0, 12, 0, 0) };
+        var save = CreateButton(UiText.T("保存", "Save"), 86); save.Margin = new Thickness(0, 0, 8, 0); save.Click += (_, _) => SaveAndClose();
+        var cancel = CreateButton(UiText.T("キャンセル", "Cancel"), 96); cancel.Click += (_, _) => Close();
+        buttons.Children.Add(save); buttons.Children.Add(cancel);
+        DockPanel.SetDock(buttons, Dock.Bottom); root.Children.Add(buttons);
 
-        var hint = new WpfTextBlock
-        {
-            Text = "フォント色は #FF262219 のようなARGB形式で指定します。",
-            Margin = new WpfThickness(0, 8, 0, 14),
-            Foreground = SubForeground,
-            Opacity = 0.95
-        };
-        root.Children.Add(hint);
-
-        var buttons = new WpfStackPanel
-        {
-            Orientation = WpfOrientation.Horizontal,
-            HorizontalAlignment = WpfHorizontalAlignment.Right
-        };
-
-        var save = CreateButton("保存", 86);
-        save.Margin = new WpfThickness(0, 0, 8, 0);
-        save.Click += (_, _) => SaveAndClose();
-
-        var cancel = CreateButton("キャンセル", 96);
-        cancel.Click += (_, _) => Close();
-
-        buttons.Children.Add(save);
-        buttons.Children.Add(cancel);
-        root.Children.Add(buttons);
-
+        var tabs = new TabControl { Background = WindowBackground, Foreground = MainForeground, BorderBrush = PanelBorder };
+        tabs.Items.Add(new TabItem { Header = UiText.T("一般", "General"), Content = BuildGeneralTab() });
+        tabs.Items.Add(new TabItem { Header = "Cloud", Content = BuildCloudTab() });
+        root.Children.Add(tabs);
         Content = root;
         UiText.ApplyToWindow(this);
     }
 
-    private static WpfButton CreateButton(string text, double width)
+    private UIElement BuildGeneralTab()
     {
-        return new WpfButton
-        {
-            Content = UiText.Translate(text),
-            Width = width,
-            Height = 30,
-            Background = ButtonBackground,
-            Foreground = MainForeground,
-            BorderBrush = PanelBorder
-        };
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        panel.Children.Add(CreateRow(UiText.T("既定の付箋幅", "Default note width"), _widthBox));
+        panel.Children.Add(CreateRow(UiText.T("既定の付箋高さ", "Default note height"), _heightBox));
+        panel.Children.Add(CreateRow(UiText.T("既定フォント", "Default font"), _fontFamilyBox));
+        panel.Children.Add(CreateRow(UiText.T("既定フォントサイズ", "Default font size"), _fontSizeBox));
+        panel.Children.Add(CreateRow(UiText.T("既定フォント色", "Default font color"), CreateColorPickerEditor(_fontColorBox)));
+        panel.Children.Add(CreateRow(UiText.T("付箋セーバー待機時間（分）", "Sticky saver idle time (minutes)"), _stickySaverMinutesBox));
+        panel.Children.Add(CreateRow(UiText.T("付箋透過度", "Sticky saver opacity"), _stickySaverOpacityBox));
+        panel.Children.Add(new TextBlock { Text = UiText.T("付箋セーバーが有効な場合、操作がない状態が指定時間続くと、付箋を10%ずつ段階的に薄くし、設定した表示濃度で停止します。", "When Sticky Saver is enabled, inactive notes fade in 10% steps and stop at the configured opacity."), Foreground = SubForeground, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap });
+        panel.Children.Add(new TextBlock { Text = UiText.T("フォント色は #FF262219 のようなARGB形式で指定します。", "Use an ARGB value such as #FF262219."), Foreground = SubForeground, Margin = new Thickness(0, 8, 0, 0), TextWrapping = TextWrapping.Wrap });
+        return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     }
 
-    private static WpfTextBox CreateTextBox(string text)
+    private UIElement BuildCloudTab()
     {
-        return new WpfTextBox
+        var panel = new StackPanel { Margin = new Thickness(16) };
+        if (!GoogleOAuthConfiguration.IsOfficialCloudBuild)
         {
-            Text = text,
-            VerticalContentAlignment = WpfVerticalAlignment.Center,
-            Height = 28,
-            Background = InputBackground,
-            Foreground = MainForeground,
-            BorderBrush = PanelBorder,
-            CaretBrush = MainForeground
-        };
-    }
-
-    private WpfStackPanel CreateColorPickerEditor(WpfTextBox textBox)
-    {
-        var panel = new WpfStackPanel
-        {
-            Orientation = WpfOrientation.Horizontal
-        };
-
-        textBox.Width = 170;
-        panel.Children.Add(textBox);
-
-        var button = CreateButton("選択...", 72);
-        button.Height = 28;
-        button.Margin = new WpfThickness(8, 0, 0, 0);
-        button.Click += (_, _) =>
-        {
-            var picked = PickColor(textBox.Text);
-            if (picked is not null)
+            panel.Children.Add(Section(UiText.T("Cloud転送", "Cloud transfer")));
+            panel.Children.Add(new TextBlock
             {
-                textBox.Text = picked;
-            }
-        };
-        panel.Children.Add(button);
-
-        return panel;
-    }
-
-    private static string? PickColor(string initialColor)
-    {
-        try
-        {
-            using var dialog = new WinFormsColorDialog
+                Text = UiText.T(
+                    "このビルドにはGoogle Drive連携設定が含まれていません。\nCloud転送を利用する場合は、公式GitHub Release版をご利用ください。",
+                    "This build does not include Google Drive integration.\nUse the official GitHub Release to use Cloud transfer."),
+                Foreground = MainForeground,
+                TextWrapping = TextWrapping.Wrap,
+                Margin = new Thickness(0, 4, 0, 14)
+            });
+            var releaseButton = CreateButton(UiText.T("公式Releaseページを開く", "Open official Releases"), 190);
+            releaseButton.Click += (_, _) =>
             {
-                FullOpen = true,
-                AnyColor = true,
-                Color = ToDrawingColor(initialColor)
+                try { System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo(GoogleOAuthConfiguration.OfficialReleaseUrl) { UseShellExecute = true }); }
+                catch (Exception ex) { MessageBox.Show(ex.Message, "MvSticky", MessageBoxButton.OK, MessageBoxImage.Error); }
             };
-
-            if (dialog.ShowDialog() == WinFormsDialogResult.OK)
+            panel.Children.Add(releaseButton);
+            panel.Children.Add(new TextBlock
             {
-                var c = dialog.Color;
-                return $"#{c.A:X2}{c.R:X2}{c.G:X2}{c.B:X2}";
-            }
-        }
-        catch
-        {
+                Text = UiText.T("ローカル付箋、保存、バックアップ機能は通常どおり利用できます。", "Local notes, saving, and backup remain fully available."),
+                Foreground = SubForeground, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 14, 0, 0)
+            });
+            return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
         }
 
-        return null;
+        panel.Children.Add(_cloudEnabled);
+        panel.Children.Add(Section(UiText.T("保存先", "Provider")));
+        panel.Children.Add(new RadioButton { Content = "Google Drive", IsChecked = true, GroupName = "CloudProvider", Foreground = MainForeground, Margin = new Thickness(0, 2, 0, 2) });
+        panel.Children.Add(new RadioButton { Content = UiText.T("OneDrive（準備中）", "OneDrive (coming later)"), IsChecked = false, IsEnabled = false, GroupName = "CloudProvider", Foreground = SubForeground, Margin = new Thickness(0, 2, 0, 2) });
+        panel.Children.Add(Section(UiText.T("Googleアカウント", "Google account")));
+        panel.Children.Add(_accountText);
+        var authButtons = new StackPanel { Orientation = Orientation.Horizontal, Margin = new Thickness(0, 8, 0, 4) };
+        var login = CreateButton(UiText.T("Googleへログイン", "Sign in to Google"), 150); login.Margin = new Thickness(0, 0, 8, 0); login.Click += async (_, _) => await LoginAsync();
+        var logout = CreateButton(UiText.T("ログアウト", "Sign out"), 100); logout.Click += async (_, _) => await LogoutAsync();
+        authButtons.Children.Add(login); authButtons.Children.Add(logout); panel.Children.Add(authButtons);
+        panel.Children.Add(Section(UiText.T("転送する内容", "Transfer contents")));
+        panel.Children.Add(CreateCheckBox(UiText.T("付箋本文・タイトル・表示設定", "Note text, title, and display settings"), true, enabled: false));
+        panel.Children.Add(_includeImages); panel.Children.Add(_includeDocuments); panel.Children.Add(_includeAudio); panel.Children.Add(_includeVideo); panel.Children.Add(_includeOther);
+        panel.Children.Add(_includePwaPreview);
+        panel.Children.Add(Section(UiText.T("付箋1件あたりの転送上限", "Per-note transfer limit")));
+        var limitPanel = new StackPanel { Orientation = Orientation.Horizontal };
+        _limitBox.Width = 90; limitPanel.Children.Add(_limitBox); limitPanel.Children.Add(new TextBlock { Text = " MB", Foreground = MainForeground, VerticalAlignment = VerticalAlignment.Center });
+        panel.Children.Add(limitPanel);
+        panel.Children.Add(new TextBlock { Text = UiText.T("上限を超える付箋はCloudへ転送されません。ローカルデータは変更されません。", "Notes over the limit are not sent to Cloud. Local data is unchanged."), Foreground = SubForeground, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(0, 8, 0, 0) });
+        return new ScrollViewer { Content = panel, VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
     }
 
-    private static DrawingColor ToDrawingColor(string color)
+    private async Task LoginAsync()
     {
+        if (!GoogleOAuthConfiguration.IsOfficialCloudBuild) return;
         try
         {
-            var converted = System.Windows.Media.ColorConverter.ConvertFromString(color);
-            if (converted is System.Windows.Media.Color c)
-            {
-                return DrawingColor.FromArgb(c.A, c.R, c.G, c.B);
-            }
+            await _cloudService.AuthenticateAsync(CancellationToken.None);
+            var account = await _cloudService.GetAccountAsync(CancellationToken.None);
+            _settings.CloudAccountDisplayName = account?.DisplayName ?? string.Empty;
+            _accountText.Text = string.IsNullOrWhiteSpace(_settings.CloudAccountDisplayName) ? UiText.T("ログイン済み", "Signed in") : _settings.CloudAccountDisplayName;
+            _saveSettings();
         }
-        catch
-        {
-        }
-
-        return DrawingColor.FromArgb(255, 38, 34, 25);
+        catch (OperationCanceledException) { MessageBox.Show(UiText.T("Googleログインはキャンセルされました。", "Google sign-in was cancelled."), "MvSticky"); }
+        catch (Exception ex) { MessageBox.Show(ex.Message, "MvSticky", MessageBoxButton.OK, MessageBoxImage.Error); }
     }
 
-    private static WpfComboBox CreateFontComboBox(string selected)
+    private async Task LogoutAsync()
     {
-        var combo = new WpfComboBox
-        {
-            IsEditable = true,
-            Height = 28,
-            Background = InputBackground,
-            Foreground = InputComboForeground,
-            BorderBrush = PanelBorder
-        };
-
-        foreach (var font in new[] { "Yu Gothic UI", "Meiryo", "Segoe UI", "Consolas", "Impact", "MS Gothic", "BIZ UDPGothic" })
-        {
-            combo.Items.Add(font);
-        }
-
-        combo.Text = selected;
-        return combo;
-    }
-
-    private static WpfGrid CreateRow(string label, System.Windows.UIElement editor)
-    {
-        var grid = new WpfGrid
-        {
-            Margin = new WpfThickness(0, 0, 0, 8)
-        };
-        grid.ColumnDefinitions.Add(new WpfColumnDefinition { Width = new WpfGridLength(145) });
-        grid.ColumnDefinitions.Add(new WpfColumnDefinition { Width = new WpfGridLength(1, WpfGridUnitType.Star) });
-
-        var lab = new WpfLabel
-        {
-            Content = UiText.Translate(label),
-            Padding = new WpfThickness(0),
-            Foreground = MainForeground,
-            VerticalContentAlignment = WpfVerticalAlignment.Center
-        };
-        WpfGrid.SetColumn(lab, 0);
-        grid.Children.Add(lab);
-
-        WpfGrid.SetColumn(editor, 1);
-        grid.Children.Add(editor);
-        return grid;
+        if (!GoogleOAuthConfiguration.IsOfficialCloudBuild) return;
+        await _cloudService.LogoutAsync(CancellationToken.None);
+        _settings.CloudAccountDisplayName = string.Empty;
+        _accountText.Text = UiText.T("未ログイン", "Not signed in");
+        _saveSettings();
     }
 
     private void SaveAndClose()
     {
-        if (!TryReadDouble(_widthBox.Text, 180, 1200, out var width))
-        {
-            WpfMessageBox.Show(UiText.T("付箋幅は 180〜1200 の数値で指定してください。", "Enter a note width from 180 to 1200."), "MvSticky");
-            return;
-        }
-
-        if (!TryReadDouble(_heightBox.Text, 120, 900, out var height))
-        {
-            WpfMessageBox.Show(UiText.T("付箋高さは 120〜900 の数値で指定してください。", "Enter a note height from 120 to 900."), "MvSticky");
-            return;
-        }
-
-        if (!TryReadDouble(_fontSizeBox.Text, 8, 72, out var fontSize))
-        {
-            WpfMessageBox.Show(UiText.T("フォントサイズは 8〜72 の数値で指定してください。", "Enter a font size from 8 to 72."), "MvSticky");
-            return;
-        }
-
+        if (!TryReadDouble(_widthBox.Text, 180, 1200, out var width)) { MessageBox.Show(UiText.T("付箋幅は 180〜1200 の数値で指定してください。", "Enter a note width from 180 to 1200."), "MvSticky"); return; }
+        if (!TryReadDouble(_heightBox.Text, 120, 900, out var height)) { MessageBox.Show(UiText.T("付箋高さは 120〜900 の数値で指定してください。", "Enter a note height from 120 to 900."), "MvSticky"); return; }
+        if (!TryReadDouble(_fontSizeBox.Text, 8, 72, out var fontSize)) { MessageBox.Show(UiText.T("フォントサイズは 8〜72 の数値で指定してください。", "Enter a font size from 8 to 72."), "MvSticky"); return; }
+        if (!int.TryParse(_stickySaverMinutesBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var stickySaverMinutes) || stickySaverMinutes < 1 || stickySaverMinutes > 1440) { MessageBox.Show(UiText.T("付箋セーバー待機時間は1～1440分の整数で指定してください。", "Enter a Sticky Saver idle time from 1 to 1440 minutes."), "MvSticky"); return; }
+        if (_stickySaverOpacityBox.SelectedValue is not int stickySaverOpacity || stickySaverOpacity < 10 || stickySaverOpacity > 90 || stickySaverOpacity % 10 != 0) { MessageBox.Show(UiText.T("付箋透過度は90%～10%を10%刻みで指定してください。", "Choose a Sticky Saver opacity from 90% to 10% in 10% steps."), "MvSticky"); return; }
+        if (!int.TryParse(_limitBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) || limit < 1 || limit > 256) { MessageBox.Show(UiText.T("転送上限は1～256MBの整数で指定してください。", "Enter an integer Cloud limit from 1 to 256 MB."), "MvSticky"); return; }
         var fontColor = string.IsNullOrWhiteSpace(_fontColorBox.Text) ? "#FF262219" : _fontColorBox.Text.Trim();
-        try
+        try { _ = ColorConverter.ConvertFromString(fontColor); } catch { MessageBox.Show(UiText.T("フォント色は #FF262219 のような形式で指定してください。", "Enter the font color in a format such as #FF262219."), "MvSticky"); return; }
+        _settings.DefaultNoteWidth = width; _settings.DefaultNoteHeight = height; _settings.DefaultFontFamily = string.IsNullOrWhiteSpace(_fontFamilyBox.Text) ? "Yu Gothic UI" : _fontFamilyBox.Text.Trim(); _settings.DefaultFontSize = fontSize; _settings.DefaultFontColor = fontColor; _settings.StickySaverIdleMinutes = stickySaverMinutes; _settings.StickySaverOpacityPercent = stickySaverOpacity;
+        if (GoogleOAuthConfiguration.IsOfficialCloudBuild)
         {
-            _ = System.Windows.Media.ColorConverter.ConvertFromString(fontColor);
+            _settings.CloudTransferEnabled = _cloudEnabled.IsChecked == true; _settings.CloudProvider = "GoogleDrive"; _settings.CloudIncludeImages = _includeImages.IsChecked == true; _settings.CloudIncludeDocuments = _includeDocuments.IsChecked == true; _settings.CloudIncludeAudio = _includeAudio.IsChecked == true; _settings.CloudIncludeVideo = _includeVideo.IsChecked == true; _settings.CloudIncludeOtherMedia = _includeOther.IsChecked == true; _settings.CloudIncludePwaPreview = _includePwaPreview.IsChecked == true; _settings.CloudTransferLimitMb = limit;
         }
-        catch
-        {
-            WpfMessageBox.Show(UiText.T("フォント色は #FF262219 のような形式で指定してください。", "Enter the font color in a format such as #FF262219."), "MvSticky");
-            return;
-        }
-
-        _settings.DefaultNoteWidth = width;
-        _settings.DefaultNoteHeight = height;
-        _settings.DefaultFontFamily = string.IsNullOrWhiteSpace(_fontFamilyBox.Text) ? "Yu Gothic UI" : _fontFamilyBox.Text.Trim();
-        _settings.DefaultFontSize = fontSize;
-        _settings.DefaultFontColor = fontColor;
-
-        DialogResult = true;
-        Close();
+        DialogResult = true; Close();
     }
 
-    private static bool TryReadDouble(string text, double min, double max, out double value)
+    private static TextBlock Section(string text) => new() { Text = text, FontWeight = FontWeights.SemiBold, Foreground = MainForeground, Margin = new Thickness(0, 14, 0, 6) };
+    private static CheckBox CreateCheckBox(string text, bool value, bool enabled = true) => new() { Content = text, IsChecked = value, IsEnabled = enabled, Foreground = MainForeground, Margin = new Thickness(0, 2, 0, 2) };
+    private static Button CreateButton(string text, double width) => new() { Content = text, Width = width, Height = 30, Background = ButtonBackground, Foreground = MainForeground, BorderBrush = PanelBorder };
+    private static TextBox CreateTextBox(string text) => new() { Text = text, VerticalContentAlignment = VerticalAlignment.Center, Height = 28, Background = InputBackground, Foreground = MainForeground, BorderBrush = PanelBorder, CaretBrush = MainForeground };
+    private static ComboBox CreateStickySaverOpacityComboBox(int selected)
     {
-        if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) &&
-            !double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value))
+        var combo = new ComboBox
         {
-            return false;
+            Height = 28,
+            Background = InputBackground,
+            Foreground = Brushes.Black,
+            BorderBrush = PanelBorder,
+            IsEditable = false,
+            SelectedValuePath = "Tag"
+        };
+        for (var value = 90; value >= 10; value -= 10)
+        {
+            combo.Items.Add(new ComboBoxItem { Content = $"{value}%", Tag = value });
         }
-
-        return value >= min && value <= max;
+        combo.SelectedValue = selected;
+        return combo;
     }
+
+    private static ComboBox CreateFontComboBox(string selected) { var c = new ComboBox { IsEditable = true, Height = 28, Background = InputBackground, Foreground = Brushes.Black, BorderBrush = PanelBorder }; foreach (var f in new[] { "Yu Gothic UI", "Meiryo", "Segoe UI", "Consolas", "Impact", "MS Gothic", "BIZ UDPGothic" }) c.Items.Add(f); c.Text = selected; return c; }
+    private static Grid CreateRow(string label, UIElement editor) { var g = new Grid { Margin = new Thickness(0, 0, 0, 8) }; g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(170) }); g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) }); var l = new Label { Content = label, Foreground = MainForeground, Padding = new Thickness(0), VerticalContentAlignment = VerticalAlignment.Center }; Grid.SetColumn(l, 0); g.Children.Add(l); Grid.SetColumn(editor, 1); g.Children.Add(editor); return g; }
+    private UIElement CreateColorPickerEditor(TextBox box) { var p = new StackPanel { Orientation = Orientation.Horizontal }; box.Width = 180; p.Children.Add(box); var b = CreateButton(UiText.T("選択...", "Choose..."), 78); b.Margin = new Thickness(8, 0, 0, 0); b.Height = 28; b.Click += (_, _) => { var c = PickColor(box.Text); if (c is not null) box.Text = c; }; p.Children.Add(b); return p; }
+    private static string? PickColor(string initial) { try { using var d = new Forms.ColorDialog { FullOpen = true, AnyColor = true, Color = ToDrawingColor(initial) }; if (d.ShowDialog() == Forms.DialogResult.OK) return $"#{d.Color.A:X2}{d.Color.R:X2}{d.Color.G:X2}{d.Color.B:X2}"; } catch { } return null; }
+    private static DrawingColor ToDrawingColor(string color) { try { if (ColorConverter.ConvertFromString(color) is Color c) return DrawingColor.FromArgb(c.A, c.R, c.G, c.B); } catch { } return DrawingColor.FromArgb(255, 38, 34, 25); }
+    private static bool TryReadDouble(string text, double min, double max, out double value) { if (!double.TryParse(text, NumberStyles.Float, CultureInfo.InvariantCulture, out value) && !double.TryParse(text, NumberStyles.Float, CultureInfo.CurrentCulture, out value)) return false; return value >= min && value <= max; }
 }

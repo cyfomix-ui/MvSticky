@@ -4,6 +4,8 @@ VisualStudioVersion = 17.0.31903.59
 MinimumVisualStudioVersion = 10.0.40219.1
 Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MvSticky", "MvSticky.csproj", "{70DF37ED-6CBD-4003-AF8A-808199AC9955}"
 EndProject
+Project("{FAE04EC0-301F-11D3-BF4B-00C04F79EFBC}") = "MvSticky.Cloud.Tests", "tests\MvSticky.Cloud.Tests\MvSticky.Cloud.Tests.csproj", "{9A49B287-8D40-44E8-A942-9118D16E72BB}"
+EndProject
 Global
 	GlobalSection(SolutionConfigurationPlatforms) = preSolution
 		Debug|Any CPU = Debug|Any CPU
@@ -14,6 +16,11 @@ Global
 		{70DF37ED-6CBD-4003-AF8A-808199AC9955}.Debug|Any CPU.Build.0 = Debug|Any CPU
 		{70DF37ED-6CBD-4003-AF8A-808199AC9955}.Release|Any CPU.ActiveCfg = Release|Any CPU
 		{70DF37ED-6CBD-4003-AF8A-808199AC9955}.Release|Any CPU.Build.0 = Release|Any CPU
+
+		{9A49B287-8D40-44E8-A942-9118D16E72BB}.Debug|Any CPU.ActiveCfg = Debug|Any CPU
+		{9A49B287-8D40-44E8-A942-9118D16E72BB}.Debug|Any CPU.Build.0 = Debug|Any CPU
+		{9A49B287-8D40-44E8-A942-9118D16E72BB}.Release|Any CPU.ActiveCfg = Release|Any CPU
+		{9A49B287-8D40-44E8-A942-9118D16E72BB}.Release|Any CPU.Build.0 = Release|Any CPU
 	EndGlobalSection
 	GlobalSection(SolutionProperties) = preSolution
 		HideSolutionNode = FALSE

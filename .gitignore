@@ -34,10 +34,28 @@ settings.json*
 .azure/
 .gitconfig
 
-# Local development history and source snapshots
-_OldSource/
-_Docs/
-_Worker/
-MvSticky_worklog_*.md
-docs/_Worker/
-docs/_WorkHistory/
+# Local OAuth/build injection files (never commit production credentials)
+.env
+.env.*
+*.oauth.json
+*.oauth.config.json
+app/Cloud/GoogleOAuthBuildConfiguration.g.cs
+Directory.Build.local.props
+*.local.props
+client_secret.json
+credentials.json
+*client_secret*.json
+*credentials*.json
+
+# Mobile PWA local/build files
+mobile-pwa/node_modules/
+mobile-pwa/dist/
+mobile-pwa/.env
+mobile-pwa/.env.*
+!mobile-pwa/.env.example
+mobile-pwa/.firebase/
+mobile-pwa/.firebaserc
+
+# Local official build configuration
+BuildConfiguration.json
+mobile-pwa/.env.local
