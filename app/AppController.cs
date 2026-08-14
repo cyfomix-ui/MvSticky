@@ -260,6 +260,7 @@ public sealed class AppController : IDisposable
             FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
             FontSize = SafeFontSize(_settings.DefaultFontSize),
             FontColor = SafeFontColor(_settings.DefaultFontColor),
+            TimestampFontSize = 21.6,
             IsEditMode = startInEditMode,
             Text = ""
         };
@@ -1801,6 +1802,7 @@ public sealed class AppController : IDisposable
                 FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
                 FontSize = SafeFontSize(_settings.DefaultFontSize),
                 FontColor = SafeFontColor(_settings.DefaultFontColor),
+                TimestampFontSize = 21.6,
                 Text = UiText.T($"{welcomeName}\n\nダブルクリックで編集\n画像/URL/MP3/MP4をDropできます。", $"{welcomeName}\n\nDouble-click to edit\nYou can drop images, URLs, MP3, and MP4 files."),
                 IsEditMode = false
             };
@@ -2533,6 +2535,7 @@ public sealed class AppController : IDisposable
             FontFamily = SafeFontFamily(_settings.DefaultFontFamily),
             FontSize = SafeFontSize(_settings.DefaultFontSize),
             FontColor = SafeFontColor(_settings.DefaultFontColor),
+            TimestampFontSize = 21.6,
             IsEditMode = false,
             TitleText = string.IsNullOrWhiteSpace(e.Title) ? UiText.T("ブラウザキャプチャ", "Browser capture") : e.Title,
             Text = string.IsNullOrWhiteSpace(e.SourceUrl) ? string.Empty : e.SourceUrl
