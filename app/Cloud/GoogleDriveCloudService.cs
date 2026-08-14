@@ -438,6 +438,26 @@ public sealed class GoogleDriveCloudService : ICloudTransferService, ICloudAccou
             if (info is not null) result.Add(info);
         }
 
+        // Keep manifest-only entries visible in the manager. Previously they vanished from the row list,
+        // which made DRIVE_SNAPSHOT_INCOMPLETE impossible to repair from the Windows UI.
+        var visibleIds = result.Select(x => x.NoteId).ToHashSet();
+        foreach (var entry in selected.Manifest.Notes.Where(x => !visibleIds.Contains(x.NoteId)))
+        {
+            result.Add(new CloudManagedNoteInfo
+            {
+                NoteId = entry.NoteId,
+                Title = string.Empty,
+                UpdatedAt = entry.UpdatedAtUtc,
+                ApplicationVersion = string.Empty,
+                NoteJsonFileId = entry.DriveFileId,
+                NoteJsonExists = false,
+                ManifestContainsNote = true,
+                IsOrphanJson = false,
+                OrphanReason = UiTextSafe("manifestから参照されていますが付箋JSONが見つかりません", "Referenced by manifest but note JSON is missing"),
+                SyncStatus = "MissingJson"
+            });
+        }
+
         return result
             .OrderBy(x => x.IsOrphanJson ? 1 : 0)
             .ThenByDescending(x => x.UpdatedAt)
@@ -576,6 +596,86 @@ public sealed class GoogleDriveCloudService : ICloudTransferService, ICloudAccou
         }
     }
 
+    public async Task<CloudTransferResult> RepairManifestConsistencyAsync(IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken)
+    {
+        EnsureCloudIncluded();
+        try
+        {
+            var token = await _oauth.GetValidTokenAsync(true, cancellationToken).ConfigureAwait(false);
+            progress?.Report(new CloudTransferProgress { Stage = "Drive整合性を診断中", Percent = 5 });
+            var resolution = await ResolveCanonicalRootAsync(token.AccessToken, cancellationToken, force: true).ConfigureAwait(false);
+            if (resolution?.Selected is null) return new CloudTransferResult { Success = false, ErrorCode = "ROOT_NOT_FOUND", ErrorMessage = "正規Drive rootが見つかりません。" };
+            var selected = resolution.Selected;
+
+            var valid = new Dictionary<Guid, (CloudNoteDocument Note, DriveChild File)>();
+            var invalidJson = 0;
+            var scanned = 0;
+            foreach (var file in selected.NoteFiles.Where(x => x.Name.EndsWith(".json", StringComparison.OrdinalIgnoreCase)))
+            {
+                cancellationToken.ThrowIfCancellationRequested();
+                scanned++;
+                progress?.Report(new CloudTransferProgress { Stage = $"付箋JSONを確認中 {scanned}/{selected.NoteFiles.Count}", Percent = 10 + (int)(45.0 * scanned / Math.Max(1, selected.NoteFiles.Count)), CurrentFileName = file.Name });
+                try
+                {
+                    var note = JsonSerializer.Deserialize<CloudNoteDocument>(await DownloadTextAsync(file.Id, token.AccessToken, cancellationToken).ConfigureAwait(false));
+                    if (note is null || note.NoteId == Guid.Empty) { invalidJson++; continue; }
+                    if (!valid.TryGetValue(note.NoteId, out var current)
+                        || string.Equals(file.Name, note.NoteId.ToString("D") + ".json", StringComparison.OrdinalIgnoreCase)
+                        || (file.ModifiedTimeUtc ?? DateTime.MinValue) > (current.File.ModifiedTimeUtc ?? DateTime.MinValue))
+                    {
+                        valid[note.NoteId] = (note, file);
+                    }
+                }
+                catch { invalidJson++; }
+            }
+
+            var original = selected.Manifest;
+            var missingIds = original.Notes.Select(x => x.NoteId).Where(id => !valid.ContainsKey(id)).Distinct().ToList();
+            var addedIds = valid.Keys.Where(id => !original.Notes.Any(x => x.NoteId == id)).ToList();
+            var remapped = original.Notes.Count(x => valid.TryGetValue(x.NoteId, out var v)
+                && ((!string.IsNullOrWhiteSpace(x.DriveFileId) && !string.Equals(x.DriveFileId, v.File.Id, StringComparison.Ordinal))
+                    || !string.Equals(Path.GetFileName(x.NotePath), v.File.Name, StringComparison.OrdinalIgnoreCase)));
+
+            if (missingIds.Count == 0 && addedIds.Count == 0 && remapped == 0 && original.Notes.Select(x => x.NoteId).Distinct().Count() == original.Notes.Count)
+                return new CloudTransferResult { Success = true, ErrorMessage = "Driveのmanifestと付箋JSONは既に整合しています。" };
+
+            progress?.Report(new CloudTransferProgress { Stage = "修復前manifestをバックアップ中", Percent = 62, CurrentFileName = "manifest.json" });
+            var backupName = $"manifest-repair-backup-{DateTime.UtcNow:yyyyMMdd-HHmmss}.json";
+            await UpsertBytesAsync(backupName, selected.Root.Id, "application/json", JsonSerializer.SerializeToUtf8Bytes(original, new JsonSerializerOptions { WriteIndented = true }), token.AccessToken, cancellationToken).ConfigureAwait(false);
+
+            // Rebuild only from valid JSON files in the canonical notes folder. No note/media/preview files are deleted.
+            // This removes dead manifest pointers, restores valid orphan JSON, fixes stale DriveFileId/path mappings and deduplicates NoteId entries.
+            progress?.Report(new CloudTransferProgress { Stage = "manifest整合性を修復中", Percent = 75, CurrentFileName = "manifest.json" });
+            var next = new CloudManifest
+            {
+                SchemaVersion = Math.Max(2, original.SchemaVersion),
+                Generation = CloudManifestRevision.Next(),
+                RevisionId = Guid.NewGuid().ToString("N"),
+                UpdatedAtUtc = DateTime.UtcNow,
+                Notes = valid.Values.Select(x => CreateManifestEntry(x.Note, x.File)).OrderByDescending(x => x.UpdatedAtUtc).ToList()
+            };
+            await UpsertBytesAsync("manifest.json", selected.Root.Id, "application/json", JsonSerializer.SerializeToUtf8Bytes(next, new JsonSerializerOptions { WriteIndented = true }), token.AccessToken, cancellationToken).ConfigureAwait(false);
+            _lastRootResolution = null;
+
+            progress?.Report(new CloudTransferProgress { Stage = "修復結果を検証中", Percent = 92 });
+            var after = await ResolveCanonicalRootAsync(token.AccessToken, cancellationToken, force: true).ConfigureAwait(false);
+            if (after?.Selected is null || !after.Selected.Complete || after.Selected.MissingJson != 0 || after.Selected.ResolvedNotes != after.Selected.Manifest.Notes.Count)
+                return new CloudTransferResult { Success = false, PartialSuccess = true, ErrorCode = "REPAIR_VERIFY_FAILED", ErrorMessage = "manifest修復後の検証に失敗しました。修復前バックアップはDriveに保存されています。" };
+
+            progress?.Report(new CloudTransferProgress { Stage = "Drive整合性修復完了", Percent = 100, CurrentFileName = "manifest.json" });
+            var detail = $"Drive整合性を修復しました。manifest {original.Notes.Count}→{next.Notes.Count}件 / 欠損参照 {missingIds.Count}件除去 / 孤立JSON {addedIds.Count}件復旧 / 参照修正 {remapped}件 / 無効JSON {invalidJson}件。修復前manifest: {backupName}";
+            return new CloudTransferResult { Success = true, ErrorMessage = detail };
+        }
+        catch (OperationCanceledException)
+        {
+            return new CloudTransferResult { Cancelled = true, ErrorMessage = "キャンセルされました。" };
+        }
+        catch (Exception ex)
+        {
+            return new CloudTransferResult { Success = false, ErrorCode = ex.GetType().Name, ErrorMessage = ex.Message };
+        }
+    }
+
     private static CloudManifestNote CreateManifestEntry(CloudNoteDocument note, DriveChild file)
     {
         var updatedAt = note.UpdatedAt == default ? file.ModifiedTimeUtc ?? DateTime.UtcNow : note.UpdatedAt.ToUniversalTime();
@@ -633,12 +733,17 @@ public sealed class GoogleDriveCloudService : ICloudTransferService, ICloudAccou
             };
             await UpsertBytesAsync("_trash.json", trashNoteId, "application/json", JsonSerializer.SerializeToUtf8Bytes(metadata, new JsonSerializerOptions { WriteIndented = true }), token.AccessToken, cancellationToken).ConfigureAwait(false);
 
-            progress?.Report(new CloudTransferProgress { Stage = "ゴミ箱へ移動中", Percent = 30 });
+            // Commit deletion intent to manifest first. If a later file move is interrupted, the remaining JSON becomes
+            // a recoverable orphan instead of leaving manifest pointing at a missing JSON (which blocks PWA refresh).
+            progress?.Report(new CloudTransferProgress { Stage = "manifest更新中", Percent = 25 });
+            await RemoveFromManifestAsync(noteId, rootId, token.AccessToken, cancellationToken).ConfigureAwait(false);
+            _lastRootResolution = null;
+
+            progress?.Report(new CloudTransferProgress { Stage = "ゴミ箱へ移動中", Percent = 40 });
             if (notesId is not null) await MoveByNameAsync(noteId.ToString("D") + ".json", notesId, trashNoteId, null, token.AccessToken, cancellationToken).ConfigureAwait(false);
             if (mediaId is not null) await MoveByNameAsync(noteId.ToString("D"), mediaId, trashNoteId, "application/vnd.google-apps.folder", token.AccessToken, cancellationToken).ConfigureAwait(false);
-            progress?.Report(new CloudTransferProgress { Stage = "ゴミ箱へ移動中", Percent = 65 });
+            progress?.Report(new CloudTransferProgress { Stage = "ゴミ箱へ移動中", Percent = 70 });
             if (previewsId is not null) await MoveByNameAsync(noteId.ToString("D"), previewsId, trashNoteId, "application/vnd.google-apps.folder", token.AccessToken, cancellationToken).ConfigureAwait(false);
-            await RemoveFromManifestAsync(noteId, rootId, token.AccessToken, cancellationToken).ConfigureAwait(false);
             progress?.Report(new CloudTransferProgress { Stage = "ゴミ箱へ移動完了", Percent = 100 });
             return new CloudTransferResult { Success = true };
         }

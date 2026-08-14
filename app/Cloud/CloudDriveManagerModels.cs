@@ -11,7 +11,7 @@ namespace MvSticky.Cloud;
 public enum CloudManagerSyncState
 {
     Unknown, PcOnly, DriveOnly, TransferWaiting, Transferring, Synced, Partial,
-    RetryWaiting, TransferFailed, DeleteWaiting, Deleting, ReconcileFailed, OrphanJson
+    RetryWaiting, TransferFailed, DeleteWaiting, Deleting, ReconcileFailed, OrphanJson, MissingJson
 }
 
 public sealed class CloudManagerFileState
@@ -54,6 +54,7 @@ public static class CloudManagerStateCalculator
     {
         if (note.RuntimeState is CloudManagerSyncState.Transferring or CloudManagerSyncState.TransferWaiting or CloudManagerSyncState.RetryWaiting or CloudManagerSyncState.TransferFailed or CloudManagerSyncState.DeleteWaiting or CloudManagerSyncState.Deleting)
             return note.RuntimeState;
+        if (note.ManifestContainsNote && !note.DriveJsonExists) return CloudManagerSyncState.MissingJson;
         if (note.DriveJsonExists && !note.ManifestContainsNote) return CloudManagerSyncState.OrphanJson;
         if (!note.ExistsOnPc && note.DriveJsonExists) return CloudManagerSyncState.DriveOnly;
         if (note.ExistsOnPc && !note.DriveJsonExists) return CloudManagerSyncState.PcOnly;
@@ -147,6 +148,7 @@ public sealed class CloudDriveManagerRow : INotifyPropertyChanged
             CloudManagerSyncState.TransferFailed => new SolidColorBrush(Color.FromRgb(215, 72, 72)),
             CloudManagerSyncState.DeleteWaiting or CloudManagerSyncState.Deleting => new SolidColorBrush(Color.FromRgb(225, 135, 45)),
             CloudManagerSyncState.OrphanJson => new SolidColorBrush(Color.FromRgb(235, 156, 54)),
+            CloudManagerSyncState.MissingJson => new SolidColorBrush(Color.FromRgb(215, 72, 72)),
             CloudManagerSyncState.Unknown or CloudManagerSyncState.ReconcileFailed => new SolidColorBrush(Color.FromRgb(145, 105, 185)),
             _ => new SolidColorBrush(Color.FromRgb(105, 115, 130))
         };
@@ -163,6 +165,7 @@ public sealed class CloudDriveManagerRow : INotifyPropertyChanged
             CloudManagerSyncState.DeleteWaiting => UiText.T("削除待ち", "Delete waiting"),
             CloudManagerSyncState.Deleting => UiText.T("削除中", "Deleting"),
             CloudManagerSyncState.OrphanJson => UiText.T("孤立JSON・manifest外", "Orphan JSON - outside manifest"),
+            CloudManagerSyncState.MissingJson => UiText.T("manifestのみ・JSON欠損", "Manifest only - JSON missing"),
             _ => UiText.T("照合不能", "Unavailable")
         } + (string.IsNullOrWhiteSpace(fileName) ? string.Empty : " · " + fileName);
     }

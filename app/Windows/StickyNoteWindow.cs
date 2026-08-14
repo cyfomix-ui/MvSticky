@@ -389,6 +389,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         _timestampLabel.MouseEnter += (_, _) => _timestampLabel.Tag = "hover";
         _timestampLabel.MouseLeave += (_, _) => _timestampLabel.Tag = null;
         _timestampLabel.PreviewMouseWheel += OnTimestampPreviewMouseWheel;
+        timestampGrid.PreviewMouseRightButtonUp += OnTitleBarRightButtonUp;
         Grid.SetColumn(_timestampLabel, 1);
         timestampGrid.Children.Add(_timestampLabel);
 
@@ -643,8 +644,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
             HorizontalAlignment = WpfHorizontalAlignment.Stretch,
             VerticalAlignment = WpfVerticalAlignment.Stretch,
             SnapsToDevicePixels = true,
-            IsHitTestVisible = true
+            IsHitTestVisible = true,
+            ToolTip = UiText.T("右クリックでメディアメニュー", "Right-click for media menu")
         };
+        _thumbnailImage.PreviewMouseRightButtonUp += OnThumbnailRightButtonUp;
         Grid.SetRow(_thumbnailImage, 0);
         Grid.SetRowSpan(_thumbnailImage, 3);
         Panel.SetZIndex(_thumbnailImage, 1000);
@@ -3183,6 +3186,75 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
     }
 
+    private void OnTitleBarRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (e.Handled || IsInteractiveHeaderElement(e.OriginalSource as DependencyObject))
+        {
+            return;
+        }
+
+        ShowNoteContextMenuWinForms();
+        e.Handled = true;
+    }
+
+    private void OnThumbnailRightButtonUp(object sender, MouseButtonEventArgs e)
+    {
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail)
+        {
+            return;
+        }
+
+        var block = GetThumbnailContextMediaBlock();
+        if (block is not null)
+        {
+            ShowBlockContextMenuWinForms(block);
+        }
+        else
+        {
+            ShowNoteContextMenuWinForms();
+        }
+
+        e.Handled = true;
+    }
+
+    private NoteBlock? GetThumbnailContextMediaBlock()
+    {
+        var current = GetCurrentCarouselMediaBlock();
+        if (current is not null)
+        {
+            return current;
+        }
+
+        return _note.Blocks.FirstOrDefault(x => x.Type is NoteBlockType.Audio or NoteBlockType.Video)
+            ?? _note.Blocks.FirstOrDefault(x => x.Type == NoteBlockType.Image)
+            ?? _note.Blocks.FirstOrDefault(x => x.Type is NoteBlockType.File or NoteBlockType.Url);
+    }
+
+    private void RestoreNormalDisplayForInlineMediaPlayback()
+    {
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail)
+        {
+            return;
+        }
+
+        _displayCycleMode = StickyDisplayCycleMode.Normal;
+        _thumbnailImage.Visibility = WpfVisibility.Collapsed;
+        _thumbnailImage.Source = null;
+        _thumbnailSnapshot = null;
+        MinWidth = 180;
+        MinHeight = 120;
+        ResizeMode = WpfResizeMode.CanResizeWithGrip;
+        _resizeGrip.Visibility = WpfVisibility.Visible;
+        _leftResizeGrip.Visibility = WpfVisibility.Visible;
+        _titleHost.Visibility = WpfVisibility.Visible;
+        _alarmStatusLabel.Visibility = WpfVisibility.Visible;
+        _alarmButton.Visibility = WpfVisibility.Visible;
+        _hideButton.Visibility = WpfVisibility.Visible;
+        _deleteButton.Visibility = WpfVisibility.Visible;
+        ApplyTransientWindowBounds(Left, Top, _normalDisplayBounds.Width, _normalDisplayBounds.Height);
+        UpdateTimestampLabel();
+    }
+
     private void RefreshContextMenu()
     {
         // WinForms ContextMenuStripを右クリック時に動的生成するため、事前再構築は不要。
@@ -5656,8 +5728,8 @@ public sealed partial class StickyNoteWindow : WpfWindow
             noteTitle = noteTitle[..48] + "…";
         }
 
-        var stamp = _note.UpdatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
-        return $"MvSticky{versionText} - {noteTitle} - {UiText.T("更新", "Updated")} {stamp}";
+        var stamp = _note.CreatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
+        return $"MvSticky{versionText} - {noteTitle} - {UiText.T("作成", "Created")} {stamp}";
     }
 
     private void UpdateWindowTitle()
@@ -5667,12 +5739,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     private void UpdateTimestampLabel()
     {
-        var stamp = _note.UpdatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
+        var stamp = _note.CreatedAt.ToString("yyyy/MM/dd HH:mm", CultureInfo.InvariantCulture);
         var fillMediaMode = HasFillMediaBlock();
         var timestampSize = _note.TimestampFontSize is >= 7 and <= 36
             ? _note.TimestampFontSize
             : 10.8;
-        if (fillMediaMode || _displayCycleMode == StickyDisplayCycleMode.Thumbnail)
+        if (_displayCycleMode == StickyDisplayCycleMode.Thumbnail)
         {
             timestampSize = Math.Min(timestampSize, 10);
         }

@@ -67,6 +67,7 @@ public sealed class CloudDriveManagerWindow : Window
     private readonly Button _deleteButton;
     private readonly Button _restoreOrphanButton;
     private readonly Button _restoreAllOrphansButton;
+    private readonly Button _repairConsistencyButton;
     private readonly Button _copyButton;
     private bool _busy;
     private bool _loadingChecks;
@@ -170,7 +171,11 @@ public sealed class CloudDriveManagerWindow : Window
         _restoreAllOrphansButton.ToolTip = UiText.T("manifestから外れたDrive JSONを、削除せずまとめてmanifest.jsonへ再登録します", "Register all Drive JSON files that are outside manifest.json back into manifest.json without deleting files");
         _restoreAllOrphansButton.Click += async (_, _) => await RestoreAllOrphansAsync();
         commandPanel.Children.Add(_restoreAllOrphansButton);
-        _interactiveControls.AddRange(new Control[] { refresh, expand, collapse, trash, diagnostics, _restoreAllOrphansButton });
+        _repairConsistencyButton = CreateActionButton(UiText.T("Drive整合性を修復", "Repair Drive consistency"));
+        _repairConsistencyButton.ToolTip = UiText.T("欠損JSONはPC原本から再転送し、残る壊れたmanifest参照と孤立JSONをバックアップ付きで整合させます", "Re-transfer missing JSON from PC sources, then repair stale manifest references and orphan JSON with a manifest backup");
+        _repairConsistencyButton.Click += async (_, _) => await RepairDriveConsistencyAsync();
+        commandPanel.Children.Add(_repairConsistencyButton);
+        _interactiveControls.AddRange(new Control[] { refresh, expand, collapse, trash, diagnostics, _restoreAllOrphansButton, _repairConsistencyButton });
         top.Children.Add(commandPanel);
 
         var searchPanel = new WrapPanel { HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(12, 0, 12, 0) };
@@ -183,7 +188,7 @@ public sealed class CloudDriveManagerWindow : Window
         {
             UiText.T("すべて", "All"), UiText.T("問題あり", "Problems"), UiText.T("転送中", "Transferring"),
             UiText.T("一部同期", "Partial"), UiText.T("PCのみ", "PC only"), UiText.T("Driveのみ", "Drive only"),
-            UiText.T("転送失敗", "Failed"), UiText.T("同期済み", "Synced"), UiText.T("孤立JSON", "Orphan JSON")
+            UiText.T("転送失敗", "Failed"), UiText.T("同期済み", "Synced"), UiText.T("孤立JSON", "Orphan JSON"), UiText.T("JSON欠損", "Missing JSON")
         };
         _filter.SelectedIndex = 0;
         _filter.SelectionChanged += (_, _) => RebuildVisible();
@@ -534,16 +539,17 @@ public sealed class CloudDriveManagerWindow : Window
         return trimmed.Length <= 12 ? trimmed : trimmed[..12] + "…";
     }
 
-    private sealed record DriveDiagnosticsSummary(int ManifestEntries, int NotesJsonFiles, int OrphanJson)
+    private sealed record DriveDiagnosticsSummary(int ManifestEntries, int NotesJsonFiles, int OrphanJson, int MissingJson)
     {
-        internal static readonly DriveDiagnosticsSummary Empty = new(0, 0, 0);
+        internal static readonly DriveDiagnosticsSummary Empty = new(0, 0, 0, 0);
 
         internal static DriveDiagnosticsSummary Parse(string text)
         {
             return new DriveDiagnosticsSummary(
                 ReadInt(text, "SelectedManifestEntries"),
                 ReadInt(text, "SelectedNotesJsonFiles"),
-                ReadInt(text, "SelectedOrphanJson"));
+                ReadInt(text, "SelectedOrphanJson"),
+                ReadInt(text, "SelectedMissingJson"));
         }
 
         private static int ReadInt(string text, string key)
@@ -646,7 +652,7 @@ public sealed class CloudDriveManagerWindow : Window
                 ShowLoadingOverlay(UiText.T($"メディア照合中　{processed} / {ids.Count}付箋", $"Reconciling media  {processed} / {ids.Count} notes"), false);
                 localMap.TryGetValue(id, out var l);
                 driveMap.TryGetValue(id, out var d);
-                var source = d ?? l!;
+                var source = d?.NoteJsonExists == true ? d : l ?? d!;
                 var existsPc = l is not null;
                 var driveJson = d?.NoteJsonExists == true;
                 var manifestContains = d?.ManifestContainsNote ?? driveJson;
@@ -697,6 +703,7 @@ public sealed class CloudDriveManagerWindow : Window
                     "RetryWaiting" => CloudManagerSyncState.RetryWaiting,
                     "Failed" => CloudManagerSyncState.TransferFailed,
                     "OrphanJson" => CloudManagerSyncState.OrphanJson,
+                    "MissingJson" => CloudManagerSyncState.MissingJson,
                     _ => CloudManagerSyncState.Unknown
                 };
 
@@ -775,7 +782,7 @@ public sealed class CloudDriveManagerWindow : Window
                     };
                     child.SyncedFileCount = f.ExistsOnDrive ? 1 : 0;
                     child.TotalFileCount = 1;
-                    child.SetState(!manifestContains ? CloudManagerSyncState.OrphanJson : f.ExistsOnDrive ? CloudManagerSyncState.Synced : existsPc ? CloudManagerSyncState.PcOnly : CloudManagerSyncState.DriveOnly);
+                    child.SetState(!manifestContains ? CloudManagerSyncState.OrphanJson : !f.ExistsOnDrive && f.Kind == UiText.T("付箋JSON", "Note JSON") ? CloudManagerSyncState.MissingJson : f.ExistsOnDrive ? CloudManagerSyncState.Synced : existsPc ? CloudManagerSyncState.PcOnly : CloudManagerSyncState.DriveOnly);
                     parent.Children.Add(child);
                 }
 
@@ -797,7 +804,7 @@ public sealed class CloudDriveManagerWindow : Window
             }
             _restoringSelection = false;
             RestoreGridOffsets();
-            _status.Text = UiText.T($"一覧 {_parents.Count} 件（manifest {_lastDriveDiagnosticsSummary.ManifestEntries} / 孤立JSON {_lastDriveDiagnosticsSummary.OrphanJson}）", $"List {_parents.Count} notes (manifest {_lastDriveDiagnosticsSummary.ManifestEntries} / orphan JSON {_lastDriveDiagnosticsSummary.OrphanJson})");
+            _status.Text = UiText.T($"一覧 {_parents.Count} 件（manifest {_lastDriveDiagnosticsSummary.ManifestEntries} / 実JSON {_lastDriveDiagnosticsSummary.NotesJsonFiles} / 欠損 {_lastDriveDiagnosticsSummary.MissingJson} / 孤立 {_lastDriveDiagnosticsSummary.OrphanJson}）", $"List {_parents.Count} notes (manifest {_lastDriveDiagnosticsSummary.ManifestEntries} / JSON {_lastDriveDiagnosticsSummary.NotesJsonFiles} / missing {_lastDriveDiagnosticsSummary.MissingJson} / orphan {_lastDriveDiagnosticsSummary.OrphanJson})");
             _initialLoadCompleted = true;
             HideLoadingOverlay();
         }
@@ -893,6 +900,7 @@ public sealed class CloudDriveManagerWindow : Window
         6 => r.SyncStateCode == CloudManagerSyncState.TransferFailed,
         7 => r.SyncStateCode == CloudManagerSyncState.Synced,
         8 => r.SyncStateCode == CloudManagerSyncState.OrphanJson,
+        9 => r.SyncStateCode == CloudManagerSyncState.MissingJson,
         _ => true
     };
 
@@ -901,15 +909,12 @@ public sealed class CloudDriveManagerWindow : Window
         int C(CloudManagerSyncState s) => _parents.Count(x => x.SyncStateCode == s);
         var json = _lastDriveDiagnosticsSummary.NotesJsonFiles;
         var orphan = _lastDriveDiagnosticsSummary.OrphanJson;
-        var suffixJa = json > 0
-            ? $"　Drive実JSON: {json}　孤立JSON: {orphan}"
-            : string.Empty;
-        var suffixEn = json > 0
-            ? $"  Drive JSON: {json}  Orphan JSON: {orphan}"
-            : string.Empty;
+        var missing = _lastDriveDiagnosticsSummary.MissingJson;
+        var suffixJa = $"　Drive実JSON: {json}　欠損JSON: {missing}　孤立JSON: {orphan}";
+        var suffixEn = $"  Drive JSON: {json}  Missing JSON: {missing}  Orphan JSON: {orphan}";
         _summary.Text = UiText.T(
-            $"PC付箋: {pc}　Drive付箋(manifest): {drive}{suffixJa}　完全一致: {C(CloudManagerSyncState.Synced)}　孤立JSON: {C(CloudManagerSyncState.OrphanJson)}　一部同期: {C(CloudManagerSyncState.Partial)}　PCのみ: {C(CloudManagerSyncState.PcOnly)}　Driveのみ: {C(CloudManagerSyncState.DriveOnly)}　失敗: {C(CloudManagerSyncState.TransferFailed)}　転送中: {C(CloudManagerSyncState.Transferring)}",
-            $"PC: {pc}  Drive(manifest): {drive}{suffixEn}  Matched: {C(CloudManagerSyncState.Synced)}  Orphan JSON: {C(CloudManagerSyncState.OrphanJson)}  Partial: {C(CloudManagerSyncState.Partial)}  PC only: {C(CloudManagerSyncState.PcOnly)}  Drive only: {C(CloudManagerSyncState.DriveOnly)}  Failed: {C(CloudManagerSyncState.TransferFailed)}  Transferring: {C(CloudManagerSyncState.Transferring)}");
+            $"PC付箋: {pc}　Drive付箋(manifest): {drive}{suffixJa}　完全一致: {C(CloudManagerSyncState.Synced)}　JSON欠損: {C(CloudManagerSyncState.MissingJson)}　孤立JSON: {C(CloudManagerSyncState.OrphanJson)}　一部同期: {C(CloudManagerSyncState.Partial)}　PCのみ: {C(CloudManagerSyncState.PcOnly)}　Driveのみ: {C(CloudManagerSyncState.DriveOnly)}　失敗: {C(CloudManagerSyncState.TransferFailed)}　転送中: {C(CloudManagerSyncState.Transferring)}",
+            $"PC: {pc}  Drive(manifest): {drive}{suffixEn}  Matched: {C(CloudManagerSyncState.Synced)}  Missing JSON: {C(CloudManagerSyncState.MissingJson)}  Orphan JSON: {C(CloudManagerSyncState.OrphanJson)}  Partial: {C(CloudManagerSyncState.Partial)}  PC only: {C(CloudManagerSyncState.PcOnly)}  Drive only: {C(CloudManagerSyncState.DriveOnly)}  Failed: {C(CloudManagerSyncState.TransferFailed)}  Transferring: {C(CloudManagerSyncState.Transferring)}");
     }
 
     private void OnSelectionChanged(object? sender, SelectionChangedEventArgs e)
@@ -995,14 +1000,59 @@ public sealed class CloudDriveManagerWindow : Window
         _syncButton.IsEnabled = has && p!.ExistsOnPc && !orphan && !_busy;
         _forceTransferButton.IsEnabled = has && p!.ExistsOnPc && !orphan && !_busy;
         _restoreOrphanButton.IsEnabled = orphan && !_busy;
-        _restoreAllOrphansButton.IsEnabled = !_busy && _parents.Any(x => x.SyncStateCode == CloudManagerSyncState.OrphanJson);
+        _restoreAllOrphansButton.IsEnabled = !_busy && _parents.Any(x => x.SyncStateCode == CloudManagerSyncState.OrphanJson) && _lastDriveDiagnosticsSummary.MissingJson == 0;
+        _repairConsistencyButton.IsEnabled = !_busy && (_lastDriveDiagnosticsSummary.MissingJson > 0 || _lastDriveDiagnosticsSummary.OrphanJson > 0 || _lastDriveDiagnosticsSummary.ManifestEntries != _lastDriveDiagnosticsSummary.NotesJsonFiles);
         _deleteButton.IsEnabled = has && !_busy;
         _copyButton.IsEnabled = has;
+    }
+
+    private async Task RepairDriveConsistencyAsync()
+    {
+        if (_busy) return;
+        var localMissing = _parents.Where(x => x.SyncStateCode == CloudManagerSyncState.MissingJson && x.ExistsOnPc).ToList();
+        var unrecoverableMissing = Math.Max(0, _lastDriveDiagnosticsSummary.MissingJson - localMissing.Count);
+        var message = UiText.T(
+            $"Driveのmanifestと実JSONの整合性を修復します。\n\nPC原本から再転送できる欠損: {localMissing.Count}件\nPC原本がない欠損参照: {unrecoverableMissing}件\n孤立JSON: {_lastDriveDiagnosticsSummary.OrphanJson}件\n\n処理内容:\n1. PC原本がある欠損JSONを先に再転送\n2. 修復前manifestをDriveへバックアップ\n3. 実在する有効JSONからmanifestを再構成\n4. 実体のないmanifest参照だけを除去\n5. 孤立JSONをmanifestへ復旧\n\n付箋JSON・メディア・プレビュー本体は削除しません。続行しますか？",
+            $"Repair consistency between Drive manifest and note JSON.\n\nMissing JSON recoverable from PC: {localMissing.Count}\nMissing references without a PC source: {unrecoverableMissing}\nOrphan JSON: {_lastDriveDiagnosticsSummary.OrphanJson}\n\nThe current manifest is backed up first. Existing note/media/preview files are not deleted. Continue?");
+        if (MessageBox.Show(message, UiText.T("Drive整合性を修復", "Repair Drive consistency"), MessageBoxButton.YesNo, MessageBoxImage.Warning) != MessageBoxResult.Yes) return;
+
+        SetBusy(true, UiText.T("Drive整合性を修復中…", "Repairing Drive consistency..."));
+        try
+        {
+            var index = 0;
+            foreach (var row in localMissing)
+            {
+                index++;
+                _status.Text = UiText.T($"欠損JSONをPC原本から再転送中 {index}/{localMissing.Count}: {row.DisplayTitle}", $"Re-uploading missing JSON from PC {index}/{localMissing.Count}: {row.DisplayTitle}");
+                row.SetState(CloudManagerSyncState.Transferring, 5);
+                var ok = await _forceResync(row.NoteId, CreateProgress(row));
+                if (!ok) throw new InvalidOperationException(UiText.T($"『{row.DisplayTitle}』の再転送に失敗したため、manifest整理は行いませんでした。", $"Re-upload failed for '{row.DisplayTitle}'. Manifest repair was not performed."));
+            }
+
+            var result = await _service.RepairManifestConsistencyAsync(CreateGeneralProgress(), CancellationToken.None);
+            if (!result.Success) throw new InvalidOperationException(string.IsNullOrWhiteSpace(result.ErrorMessage) ? UiText.T("Drive整合性修復に失敗しました", "Drive consistency repair failed") : result.ErrorMessage);
+            _status.Text = result.ErrorMessage;
+            SetBusy(false, _status.Text);
+            await ReloadAsync();
+        }
+        catch (Exception ex)
+        {
+            _status.Text = ex.Message;
+        }
+        finally
+        {
+            if (_busy) SetBusy(false, _status.Text);
+        }
     }
 
     private async Task RestoreAllOrphansAsync()
     {
         if (_busy) return;
+        if (_lastDriveDiagnosticsSummary.MissingJson > 0)
+        {
+            _status.Text = UiText.T("manifest参照先のJSON欠損があるため、先に『Drive整合性を修復』を実行してください。", "Manifest references missing JSON. Run 'Repair Drive consistency' first.");
+            return;
+        }
         var count = _parents.Count(x => x.SyncStateCode == CloudManagerSyncState.OrphanJson);
         if (count <= 0)
         {

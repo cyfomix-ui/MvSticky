@@ -21,6 +21,7 @@ public interface ICloudTransferService
     Task<string> GetDriveDiagnosticsAsync(CancellationToken cancellationToken);
     Task<CloudTransferResult> RestoreOrphanNoteToManifestAsync(Guid noteId, IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken);
     Task<CloudTransferResult> RestoreAllOrphanNotesToManifestAsync(IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken);
+    Task<CloudTransferResult> RepairManifestConsistencyAsync(IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken);
     Task<CloudTransferResult> DeleteManagedNoteAsync(Guid noteId, IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken);
     Task<IReadOnlyList<CloudTrashNoteInfo>> ListTrashAsync(CancellationToken cancellationToken);
     Task<CloudTransferResult> PermanentlyDeleteTrashNoteAsync(Guid noteId, IProgress<CloudTransferProgress>? progress, CancellationToken cancellationToken);
