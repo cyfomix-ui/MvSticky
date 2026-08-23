@@ -26,7 +26,9 @@ using MvSticky.Services;
 using MvSticky.Windows;
 using WpfVisualTreeHelper = System.Windows.Media.VisualTreeHelper;
 using WpfWindow = System.Windows.Window;
+using WpfWindowInteropHelper = System.Windows.Interop.WindowInteropHelper;
 using WpfPoint = System.Windows.Point;
+using WpfRect = System.Windows.Rect;
 using WpfApplication = System.Windows.Application;
 using WpfMessageBox = System.Windows.MessageBox;
 using WpfMessageBoxButton = System.Windows.MessageBoxButton;
@@ -44,6 +46,23 @@ namespace MvSticky;
 
 public sealed class AppController : IDisposable
 {
+    private const uint GwHwndPrev = 3;
+
+    [DllImport("user32.dll")]
+    private static extern IntPtr GetWindow(IntPtr hWnd, uint uCmd);
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct NativeWindowRect
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll")]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool GetWindowRect(IntPtr hWnd, out NativeWindowRect lpRect);
     private static readonly string[] PastelPalette =
     {
         "#FFFFF6A8", // bright yellow
@@ -680,9 +699,9 @@ public sealed class AppController : IDisposable
         });
 
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add(UiText.T("矩  形  録  画", "Region recording"), null, (_, _) =>
+        menu.Items.Add(UiText.T("矩  形  選  択", "Select notes by region"), null, (_, _) =>
         {
-            WpfApplication.Current.Dispatcher.BeginInvoke(LaunchWindowsRegionCapture);
+            WpfApplication.Current.Dispatcher.BeginInvoke(SelectDesktopNotesByRegion);
         });
 
         menu.Items.Add(new WinFormsToolStripSeparator());
@@ -772,27 +791,78 @@ public sealed class AppController : IDisposable
         Save();
     }
 
-    private void LaunchWindowsRegionCapture()
+    private void SelectDesktopNotesByRegion()
     {
-        try
+        // A region selection is a brand-new desktop selection.  Clear both the controller
+        // selection set and each window's pending click/drag gesture *before* the overlay is
+        // shown.  Leaving those states alive until MouseUp made the second and later region
+        // selections inherit the previous selection and could also swallow the next arrange
+        // command.
+        ResetDesktopSelectionForNewRegion();
+
+        using var selector = new ScreenRegionSelectorForm();
+        if (selector.ShowDialog() != System.Windows.Forms.DialogResult.OK ||
+            selector.SelectedRegion.Width < 2 || selector.SelectedRegion.Height < 2)
         {
-            // Open the Snipping Tool application only. Do not invoke ms-screenclip:,
-            // because that URI immediately enters rectangle selection mode.
-            Process.Start(new ProcessStartInfo
-            {
-                FileName = "SnippingTool.exe",
-                UseShellExecute = true
-            });
+            return;
         }
-        catch (Exception error)
+
+        var selectionRegion = selector.SelectedRegion;
+        var selectedIds = new List<Guid>();
+
+        foreach (var pair in _windows)
         {
-            _activityLog.Write("Error", "RegionCapture", "LaunchFailed", null, "", error.ToString());
-            WpfMessageBox.Show(
-                UiText.T("Windowsの切り取りツールを起動できませんでした。", "Could not start Windows Snipping Tool.") +
-                "\n" + error.Message,
-                "MvSticky",
-                WpfMessageBoxButton.OK,
-                WpfMessageBoxImage.Warning);
+            var window = pair.Value;
+            if (!window.IsVisible || window.WindowState == System.Windows.WindowState.Minimized)
+            {
+                continue;
+            }
+
+            var hwnd = new WpfWindowInteropHelper(window).Handle;
+            if (hwnd == IntPtr.Zero || !GetWindowRect(hwnd, out var rect))
+            {
+                continue;
+            }
+
+            var width = rect.Right - rect.Left;
+            var height = rect.Bottom - rect.Top;
+            if (width <= 0 || height <= 0)
+            {
+                continue;
+            }
+
+            // Treat a note as being inside the rubber-band selection when its centre is
+            // inside the selected rectangle.  This avoids accidentally carrying a nearby
+            // large note into the new selection just because one edge overlaps the region.
+            var centerX = rect.Left + width / 2;
+            var centerY = rect.Top + height / 2;
+            if (!selectionRegion.Contains(centerX, centerY))
+            {
+                continue;
+            }
+
+            selectedIds.Add(pair.Key);
+        }
+
+        foreach (var id in selectedIds)
+        {
+            _desktopSelectedNoteIds.Add(id);
+        }
+        _desktopPrimarySelectedNoteId = selectedIds.Count > 0 ? selectedIds[^1] : null;
+        UpdateDesktopSelectionVisuals();
+    }
+
+    private void ResetDesktopSelectionForNewRegion()
+    {
+        _desktopSelectedNoteIds.Clear();
+        _desktopPrimarySelectedNoteId = null;
+        _desktopGroupDragLeaderId = null;
+        _desktopGroupDragStartPositions.Clear();
+        _applyingDesktopGroupDrag = false;
+
+        foreach (var window in _windows.Values)
+        {
+            window.ResetDesktopSelectionInteractionState(clearSelectionVisual: true);
         }
     }
 
@@ -811,46 +881,148 @@ public sealed class AppController : IDisposable
 
     private void ShowNotePalette()
     {
-        _notePaletteWindow?.Close();
-        _noteMiniPreviewWindow?.Close();
-
-        // The palette is Topmost, so capture every visible note before showing it. This also
-        // keeps palette redraw/hover/resize operations independent from capture work.
-        WpfApplication.Current.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
-        var noteCaptures = CaptureVisibleNoteWindows();
-
-        var window = new NotePaletteWindow(
-            _notes.ToList(),
-            noteCaptures,
-            HighlightNoteFromPalette,
-            ActivateNoteFromPalette,
-            FlashNoteFromPalette,
-            DeleteNoteFromPalette,
-            UpdateNoteLayoutFromPalette,
-            CommitNoteLayoutChangesFromPalette,
-            BringNotesToFrontFromPalette,
-            SendNotesToBackFromPalette,
-            ToggleNotesVisibilityFromPalette,
-            _cloudTransferService,
-            () => _notes.Select(n => n.Id).ToHashSet(),
-            ImportMobileNoteAtAsync,
-            OpenCloudDriveManager);
-
-        PlaceWindowAboveTray(window);
-        window.Closed += (_, _) =>
+        var previousCursor = System.Windows.Input.Mouse.OverrideCursor;
+        System.Windows.Input.Mouse.OverrideCursor = System.Windows.Input.Cursors.Wait;
+        try
         {
-            if (ReferenceEquals(_notePaletteWindow, window))
+                _notePaletteWindow?.Close();
+                _noteMiniPreviewWindow?.Close();
+
+                // The palette is Topmost, so capture every visible note before showing it. This also
+                // keeps palette redraw/hover/resize operations independent from capture work.
+                WpfApplication.Current.Dispatcher.Invoke(() => { }, System.Windows.Threading.DispatcherPriority.Render);
+                var liveNotes = GetVisiblePaletteNotes();
+                var noteCaptures = CaptureVisibleNoteWindows();
+
+                var window = new NotePaletteWindow(
+                    liveNotes,
+                    noteCaptures,
+                    HighlightNoteFromPalette,
+                    ActivateNoteFromPalette,
+                    FlashNoteFromPalette,
+                    DeleteNoteFromPalette,
+                    ToggleThumbnailDisplayFromPalette,
+                    UpdateNoteLayoutFromPalette,
+                    CommitNoteLayoutChangesFromPalette,
+                    BringNotesToFrontFromPalette,
+                    SendNotesToBackFromPalette,
+                    ToggleNotesVisibilityFromPalette,
+                    ExecuteDesktopSelectedNotesCommand,
+                    _cloudTransferService,
+                    () => _notes.Select(n => n.Id).ToHashSet(),
+                    ImportMobileNoteAtAsync,
+                    OpenCloudDriveManager,
+                    AssignNoteToMobileDeviceAsync,
+                    GetVisiblePaletteNotes,
+                    CaptureVisibleNoteWindows);
+
+                PlaceWindowAboveTray(window);
+                window.Closed += (_, _) =>
+                {
+                    if (ReferenceEquals(_notePaletteWindow, window))
+                    {
+                        _notePaletteWindow = null;
+                    }
+
+                    HighlightNoteFromPalette(null);
+                    _noteMiniPreviewWindow?.Close();
+                    _noteMiniPreviewWindow = null;
+                };
+
+                _notePaletteWindow = window;
+                window.Show();
+
+        }
+        finally
+        {
+            System.Windows.Input.Mouse.OverrideCursor = previousCursor;
+        }
+    }
+    private IReadOnlyList<StickyNote> GetVisiblePaletteNotes()
+    {
+        var candidates = new List<(StickyNote Note, StickyNoteWindow Window, WpfRect Rect, int ZOrder)>();
+        foreach (var note in _notes)
+        {
+            if (!_windows.TryGetValue(note.Id, out var window)
+                || !window.IsLoaded
+                || !window.IsVisible
+                || window.WindowState == System.Windows.WindowState.Minimized)
             {
-                _notePaletteWindow = null;
+                continue;
             }
 
-            HighlightNoteFromPalette(null);
-            _noteMiniPreviewWindow?.Close();
-            _noteMiniPreviewWindow = null;
-        };
+            try
+            {
+                // Keep the palette tied to the real desktop window without modifying UpdatedAt.
+                window.SyncPaletteVisualStateToModel();
+                var width = Math.Max(1.0, window.ActualWidth > 1 ? window.ActualWidth : window.Width);
+                var height = Math.Max(1.0, window.ActualHeight > 1 ? window.ActualHeight : window.Height);
+                var rect = new WpfRect(window.Left, window.Top, width, height);
+                var hwnd = new WpfWindowInteropHelper(window).Handle;
+                candidates.Add((note, window, rect, GetWindowZOrder(hwnd)));
+            }
+            catch
+            {
+                continue;
+            }
+        }
 
-        _notePaletteWindow = window;
-        window.Show();
+        // The desktop can contain stale/stacked note windows at almost the same physical location.
+        // On the real desktop only the frontmost one is visible, so the palette must not expose
+        // every covered window as a separate marker.  Process front-to-back and suppress windows
+        // whose visible rectangle is almost completely covered by an already accepted note.
+        var visible = new List<StickyNote>();
+        var visibleRects = new List<WpfRect>();
+        foreach (var candidate in candidates
+                     .OrderBy(x => x.ZOrder)
+                     .ThenByDescending(x => x.Note.UpdatedAt))
+        {
+            if (visibleRects.Any(front => IsEffectivelySameVisiblePlacement(front, candidate.Rect)))
+            {
+                continue;
+            }
+
+            visible.Add(candidate.Note);
+            visibleRects.Add(candidate.Rect);
+        }
+
+        return visible;
+    }
+
+    private static int GetWindowZOrder(IntPtr hwnd)
+    {
+        if (hwnd == IntPtr.Zero) return int.MaxValue;
+        var order = 0;
+        var current = hwnd;
+        // GW_HWNDPREV walks toward the top of the z-order.  Fewer predecessors = more visible.
+        while (order < 4096)
+        {
+            current = GetWindow(current, GwHwndPrev);
+            if (current == IntPtr.Zero) break;
+            order++;
+        }
+        return order;
+    }
+
+    private static bool IsEffectivelySameVisiblePlacement(WpfRect front, WpfRect candidate)
+    {
+        var intersection = WpfRect.Intersect(front, candidate);
+        if (intersection.IsEmpty || intersection.Width <= 0 || intersection.Height <= 0) return false;
+
+        var candidateArea = Math.Max(1.0, candidate.Width * candidate.Height);
+        var frontArea = Math.Max(1.0, front.Width * front.Height);
+        var smallerArea = Math.Min(candidateArea, frontArea);
+        var overlap = (intersection.Width * intersection.Height) / smallerArea;
+
+        var frontCenter = new WpfPoint(front.Left + front.Width / 2.0, front.Top + front.Height / 2.0);
+        var candidateCenter = new WpfPoint(candidate.Left + candidate.Width / 2.0, candidate.Top + candidate.Height / 2.0);
+        var centerDistance = Math.Sqrt(
+            Math.Pow(frontCenter.X - candidateCenter.X, 2) +
+            Math.Pow(frontCenter.Y - candidateCenter.Y, 2));
+
+        // Exact/near-exact duplicates, including a stale 128x128 thumbnail hidden under
+        // a normal note, should be represented once.  Deliberately offset overlapping notes stay.
+        return overlap >= 0.92 && centerDistance <= 24.0;
     }
 
     private IReadOnlyDictionary<Guid, System.Windows.Media.Imaging.BitmapSource> CaptureVisibleNoteWindows()
@@ -869,6 +1041,17 @@ public sealed class AppController : IDisposable
 
             try
             {
+                // Thumbnail windows are physically 128x128, but StickyNoteWindow keeps the full
+                // pre-thumbnail content snapshot for hover preview. Use that same snapshot in the
+                // palette so its marker and click preview show the note contents, not a recapture
+                // of the already-shrunk desktop window.
+                var thumbnailContent = noteWindow.GetPaletteThumbnailContentSnapshot();
+                if (thumbnailContent is not null)
+                {
+                    captures[note.Id] = thumbnailContent;
+                    continue;
+                }
+
                 // WebView2/video surfaces are best represented by the composed screen image.
                 // Plain WPF notes prefer PrintWindow so unrelated overlapping windows are avoided.
                 var hasHostedOrAcceleratedContent = note.Blocks.Any(block =>
@@ -892,6 +1075,21 @@ public sealed class AppController : IDisposable
 
         return captures;
     }
+
+
+private void ToggleThumbnailDisplayFromPalette(Guid noteId)
+{
+    if (!_windows.TryGetValue(noteId, out var window)
+        || !window.IsLoaded
+        || !window.IsVisible)
+    {
+        return;
+    }
+
+    window.ToggleThumbnailDisplayFromPalette();
+    RequestSave();
+    window.Dispatcher.BeginInvoke(new Action(() => _notePaletteWindow?.RefreshFromLiveNotes()), System.Windows.Threading.DispatcherPriority.Background);
+}
 
     private void HighlightNoteFromPalette(Guid? noteId)
     {
@@ -956,10 +1154,7 @@ public sealed class AppController : IDisposable
 
         if (_windows.TryGetValue(noteId, out var window))
         {
-            window.Left = left;
-            window.Top = top;
-            window.Width = width;
-            window.Height = height;
+            window.ApplyArrangedNormalBounds(left, top, width, height);
         }
     }
 
@@ -1118,6 +1313,7 @@ public sealed class AppController : IDisposable
         _notes.Add(note);
         ShowNote(note);
         Save();
+        _notePaletteWindow?.RefreshFromLiveNotes();
         return true;
     }
 
@@ -1809,6 +2005,15 @@ public sealed class AppController : IDisposable
             loaded.Add(first);
         }
 
+        // A single NoteId must correspond to a single desktop window/model.  Older files can
+        // contain duplicate NoteIds (also observed by Drive Manager).  Keeping all duplicates
+        // makes selection/arrange dictionaries fail and leaves hidden duplicate work in memory.
+        // Normalize once before creating windows, preferring the newest persisted copy.
+        loaded = loaded
+            .GroupBy(n => n.Id)
+            .Select(g => g.OrderByDescending(n => n.UpdatedAt).First())
+            .ToList();
+
         foreach (var note in loaded)
         {
             ApplyMissingDefaults(note);
@@ -1838,13 +2043,11 @@ public sealed class AppController : IDisposable
 
     private void ClearDesktopNoteSelection()
     {
-        if (_desktopSelectedNoteIds.Count == 0)
-        {
-            return;
-        }
-
         _desktopSelectedNoteIds.Clear();
         _desktopPrimarySelectedNoteId = null;
+
+        // Always synchronize window decorations, even if the controller set is already empty.
+        // This heals an old/stale orange border left by earlier selection implementations.
         UpdateDesktopSelectionVisuals();
     }
 
@@ -1932,7 +2135,19 @@ public sealed class AppController : IDisposable
 
     private void ExecuteDesktopSelectedNotesCommand(string command)
     {
-        var selected = _notes.Where(n => _desktopSelectedNoteIds.Contains(n.Id)).ToList();
+        // Preserve the current Ctrl/region multi-selection while executing an arrange command.
+        // Resetting per-window interaction state here can cancel the context-menu selection
+        // gesture before the command is applied.  Region-selection cleanup is intentionally
+        // performed only when a NEW region selection starts.
+        var selected = _desktopSelectedNoteIds
+            .Where(id => _windows.TryGetValue(id, out var w) && w.IsVisible && w.WindowState != System.Windows.WindowState.Minimized)
+            .Select(id => _notes
+                .Where(n => n.Id == id)
+                .OrderByDescending(n => n.UpdatedAt)
+                .FirstOrDefault())
+            .Where(n => n is not null)
+            .Select(n => n!)
+            .ToList();
         if (selected.Count == 0)
         {
             return;
@@ -1950,6 +2165,16 @@ public sealed class AppController : IDisposable
             ? selected.FirstOrDefault(n => n.Id == _desktopPrimarySelectedNoteId.Value) ?? selected[0]
             : selected[0];
 
+        // Alignment must use the size that is actually visible on the desktop.  A thumbnail
+        // keeps its normal Width/Height in the model but is physically 128x128, while
+        // DoubleSize is physically 2x.  Using the stored normal size here makes right/bottom
+        // alignment and distribution look wrong even when the display mode itself is preserved.
+        var displayBounds = selected.ToDictionary(
+            n => n.Id,
+            n => _windows.TryGetValue(n.Id, out var window)
+                ? window.GetCurrentDesktopDisplayBounds()
+                : new WpfRect(n.Left, n.Top, n.Width, n.Height));
+
         switch (command)
         {
             case "AlignTop":
@@ -1966,14 +2191,14 @@ public sealed class AppController : IDisposable
             }
             case "AlignRight":
             {
-                var value = selected.Max(n => n.Left + n.Width);
-                foreach (var note in selected) note.Left = value - note.Width;
+                var value = selected.Max(n => displayBounds[n.Id].Right);
+                foreach (var note in selected) note.Left = value - displayBounds[note.Id].Width;
                 break;
             }
             case "AlignBottom":
             {
-                var value = selected.Max(n => n.Top + n.Height);
-                foreach (var note in selected) note.Top = value - note.Height;
+                var value = selected.Max(n => displayBounds[n.Id].Bottom);
+                foreach (var note in selected) note.Top = value - displayBounds[note.Id].Height;
                 break;
             }
             case "MatchWidth":
@@ -1983,7 +2208,7 @@ public sealed class AppController : IDisposable
                 foreach (var note in selected) note.Height = primary.Height;
                 break;
             case "Distribute":
-                DistributeDesktopSelectedNotes(selected);
+                DistributeDesktopSelectedNotes(selected, displayBounds);
                 break;
             default:
                 return;
@@ -1993,10 +2218,7 @@ public sealed class AppController : IDisposable
         {
             if (_windows.TryGetValue(note.Id, out var window))
             {
-                window.Left = note.Left;
-                window.Top = note.Top;
-                window.Width = note.Width;
-                window.Height = note.Height;
+                window.ApplyArrangedNormalBounds(note.Left, note.Top, note.Width, note.Height);
             }
         }
 
@@ -2004,37 +2226,39 @@ public sealed class AppController : IDisposable
         UpdateDesktopSelectionVisuals();
     }
 
-    private static void DistributeDesktopSelectedNotes(IReadOnlyList<StickyNote> selected)
+    private static void DistributeDesktopSelectedNotes(
+        IReadOnlyList<StickyNote> selected,
+        IReadOnlyDictionary<Guid, WpfRect> displayBounds)
     {
         if (selected.Count < 3)
         {
             return;
         }
 
-        var minLeft = selected.Min(n => n.Left);
-        var maxRight = selected.Max(n => n.Left + n.Width);
-        var minTop = selected.Min(n => n.Top);
-        var maxBottom = selected.Max(n => n.Top + n.Height);
+        var minLeft = selected.Min(n => displayBounds[n.Id].Left);
+        var maxRight = selected.Max(n => displayBounds[n.Id].Right);
+        var minTop = selected.Min(n => displayBounds[n.Id].Top);
+        var maxBottom = selected.Max(n => displayBounds[n.Id].Bottom);
         if (maxRight - minLeft >= maxBottom - minTop)
         {
-            var ordered = selected.OrderBy(n => n.Left).ToList();
-            var firstCenter = ordered[0].Left + ordered[0].Width / 2.0;
-            var lastCenter = ordered[^1].Left + ordered[^1].Width / 2.0;
+            var ordered = selected.OrderBy(n => displayBounds[n.Id].Left).ToList();
+            var firstCenter = displayBounds[ordered[0].Id].Left + displayBounds[ordered[0].Id].Width / 2.0;
+            var lastCenter = displayBounds[ordered[^1].Id].Left + displayBounds[ordered[^1].Id].Width / 2.0;
             var step = (lastCenter - firstCenter) / (ordered.Count - 1);
             for (var i = 1; i < ordered.Count - 1; i++)
             {
-                ordered[i].Left = firstCenter + step * i - ordered[i].Width / 2.0;
+                ordered[i].Left = firstCenter + step * i - displayBounds[ordered[i].Id].Width / 2.0;
             }
         }
         else
         {
-            var ordered = selected.OrderBy(n => n.Top).ToList();
-            var firstCenter = ordered[0].Top + ordered[0].Height / 2.0;
-            var lastCenter = ordered[^1].Top + ordered[^1].Height / 2.0;
+            var ordered = selected.OrderBy(n => displayBounds[n.Id].Top).ToList();
+            var firstCenter = displayBounds[ordered[0].Id].Top + displayBounds[ordered[0].Id].Height / 2.0;
+            var lastCenter = displayBounds[ordered[^1].Id].Top + displayBounds[ordered[^1].Id].Height / 2.0;
             var step = (lastCenter - firstCenter) / (ordered.Count - 1);
             for (var i = 1; i < ordered.Count - 1; i++)
             {
-                ordered[i].Top = firstCenter + step * i - ordered[i].Height / 2.0;
+                ordered[i].Top = firstCenter + step * i - displayBounds[ordered[i].Id].Height / 2.0;
             }
         }
     }
@@ -2161,7 +2385,8 @@ public sealed class AppController : IDisposable
         var window = new MvSticky.Windows.NewMobileNotesWindow(
             _cloudTransferService,
             () => _notes.Select(n => n.Id).ToHashSet(),
-            ImportMobileNoteAtAsync);
+            ImportMobileNoteAtAsync,
+            AssignNoteToMobileDeviceAsync);
         window.Show();
     }
 
@@ -2173,7 +2398,10 @@ public sealed class AppController : IDisposable
         // PCへ取り込むときは、現在の「新規付箋」既定サイズで生成する。
         var width = Math.Clamp(SafeNoteWidth(), 220, 1000);
         var height = Math.Clamp(SafeNoteHeight(), 160, 780);
-        var pos = ClampToVirtualDesktop(dip.X - width / 2, dip.Y - 28, width, height);
+        // D&D座標は付箋左上の配置基準として扱う。中央寄せやタイトルバー分の固定オフセットは加えない。
+        var pos = ClampToVirtualDesktop(dip.X, dip.Y, width, height);
+        var sourceDeviceName = string.IsNullOrWhiteSpace(document.SourceDeviceName) ? InferMobileDeviceName(document) : document.SourceDeviceName.Trim();
+        var deviceNoteColor = MobileDevicePresentation.GetDeviceNoteColor(sourceDeviceName);
         var note = new StickyNote
         {
             Id = document.NoteId,
@@ -2182,7 +2410,8 @@ public sealed class AppController : IDisposable
             Left = pos.X, Top = pos.Y, Width = width, Height = height,
             TitleText = document.Title ?? string.Empty,
             Text = document.Text ?? string.Empty,
-            Color = string.IsNullOrWhiteSpace(document.Color) ? GetNextPastelColor() : document.Color,
+            // Make the PC sticky visually match the source-device tab/card color.
+            Color = deviceNoteColor,
             FontFamily = SafeFontFamily(document.FontFamily),
             FontSize = document.FontSize > 0 ? document.FontSize : SafeFontSize(_settings.DefaultFontSize),
             FontColor = string.IsNullOrWhiteSpace(document.FontColor) ? SafeFontColor(_settings.DefaultFontColor) : document.FontColor,
@@ -2191,6 +2420,8 @@ public sealed class AppController : IDisposable
             TimestampFontSize = document.TimestampFontSize > 0 ? document.TimestampFontSize : 9,
             TimestampFontColor = document.TimestampFontColor ?? string.Empty,
             PanelOpacity = Math.Clamp(document.Opacity <= 0 ? 1 : document.Opacity, .2, 1), Topmost = document.Topmost, IsEditMode = false,
+            SourceDeviceName = sourceDeviceName,
+            TargetDeviceName = document.TargetDeviceName ?? string.Empty,
             IsUserSized = false,
             // Drive由来の付箋なので、PCへ配置した直後から同期チェックONで管理対象にする。
             CloudSyncEnabled = true, CloudSyncState = "Completed",
@@ -2283,12 +2514,17 @@ public sealed class AppController : IDisposable
         _notes.Add(note);
         ShowNote(note);
         Save();
+        _notePaletteWindow?.RefreshFromLiveNotes();
         return true;
     }
 
     private IReadOnlyList<CloudManagedNoteInfo> GetLocalManagedNotes()
     {
         return _notes.Where(n => n.CloudSyncEnabled || n.CloudSyncState is "Queued" or "Transferring")
+            // Old imports can leave more than one in-memory record with the same NoteId.
+            // Cloud/Drive management is NoteId based, so expose only the newest state.
+            .GroupBy(n => n.Id)
+            .Select(g => g.OrderByDescending(n => n.UpdatedAt).First())
             .Select(n => new CloudManagedNoteInfo
             {
                 NoteId = n.Id,
@@ -2352,6 +2588,39 @@ public sealed class AppController : IDisposable
         }
         finally { _cloudTransfersInProgress.Remove(noteId); }
     }
+
+
+private Task<bool> AssignNoteToMobileDeviceAsync(Guid noteId, string deviceName)
+{
+    var note = _notes.FirstOrDefault(n => n.Id == noteId);
+    if (note is null || string.IsNullOrWhiteSpace(deviceName))
+    {
+        return Task.FromResult(false);
+    }
+
+    note.TargetDeviceName = deviceName.Trim();
+    if (!note.CloudSyncEnabled)
+    {
+        note.CloudSyncEnabled = true;
+    }
+    note.CloudSyncState = "Queued";
+    note.CloudSyncProgressPercent = 0;
+    note.UpdatedAt = DateTime.Now;
+    if (_windows.TryGetValue(noteId, out var window))
+    {
+        window.FlushToModel();
+        window.UpdateCloudSyncProgress("Queued", 0);
+    }
+    RequestSave();
+    _cloudBackgroundSync.EnqueueUpload(note, $"機種タブ転送:{note.TargetDeviceName}");
+    return Task.FromResult(true);
+}
+
+private static string InferMobileDeviceName(CloudNoteDocument document)
+{
+    var detected = MobileDevicePresentation.DetectDeviceName(document);
+    return string.IsNullOrWhiteSpace(detected) ? string.Empty : detected;
+}
 
     private async Task<bool> IsDriveNoteCurrentAsync(StickyNote note, CloudTransferPackage package, CancellationToken cancellationToken)
     {
@@ -2671,6 +2940,7 @@ public sealed class AppController : IDisposable
         _windows.Remove(noteId);
         window.Close();
         Save();
+        _notePaletteWindow?.RefreshFromLiveNotes();
     }
 
     private void DuplicateNote(StickyNote source)

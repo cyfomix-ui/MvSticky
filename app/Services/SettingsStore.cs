@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Text.Json;
 using System.Text.Json.Serialization;
@@ -36,6 +36,7 @@ public sealed class SettingsStore
             var settings = JsonSerializer.Deserialize<AppSettings>(json, _jsonOptions) ?? new AppSettings();
             settings.CloudTransferLimitMb = Math.Clamp(settings.CloudTransferLimitMb <= 0 ? 256 : settings.CloudTransferLimitMb, 1, 256);
             if (string.IsNullOrWhiteSpace(settings.CloudProvider)) settings.CloudProvider = "GoogleDrive";
+            if (!double.IsFinite(settings.ThumbnailHoverScale) || settings.ThumbnailHoverScale < 0.25 || settings.ThumbnailHoverScale > 4.0) settings.ThumbnailHoverScale = 1.0;
             if (!double.IsFinite(settings.CloudDriveManagerWindowLeft)) settings.CloudDriveManagerWindowLeft = -1;
             if (!double.IsFinite(settings.CloudDriveManagerWindowTop)) settings.CloudDriveManagerWindowTop = -1;
             if (!double.IsFinite(settings.CloudDriveManagerWindowWidth) || settings.CloudDriveManagerWindowWidth < 640) settings.CloudDriveManagerWindowWidth = 1120;

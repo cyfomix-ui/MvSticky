@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 
 namespace MvSticky.Models;
@@ -9,6 +9,8 @@ public sealed class AppSettings
     public double DefaultNoteHeight { get; set; } = 250;
     public string DefaultFontFamily { get; set; } = "Yu Gothic UI";
     public double DefaultFontSize { get; set; } = 15;
+    public double ThumbnailHoverScale { get; set; } = 1.0;
+    public bool ThumbnailHoverPreviewEnabled { get; set; } = true;
     public string DefaultFontColor { get; set; } = "#FF262219";
     public int NextColorIndex { get; set; } = 0;
     public bool StickySaverEnabled { get; set; }

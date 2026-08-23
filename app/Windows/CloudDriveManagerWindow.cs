@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -639,7 +639,17 @@ public sealed class CloudDriveManagerWindow : Window
             var drive = await _service.ListManagedNotesAsync(token);
             MarkDriveAccessed();
             var locals = _localNotes();
-            var localMap = locals.ToDictionary(x => x.NoteId);
+            // A duplicated local NoteId must not make Drive Manager unusable. This can happen
+            // when an old/imported note record remains alongside the currently visible note.
+            // Prefer the newest local state and keep the manager available so the user can
+            // inspect/repair Drive data instead of failing at ToDictionary().
+            var localMap = locals
+                .GroupBy(x => x.NoteId)
+                .ToDictionary(
+                    g => g.Key,
+                    g => g.OrderByDescending(x => x.UpdatedAt)
+                          .ThenByDescending(x => x.TransferredAtUtc)
+                          .First());
             var driveMap = drive.GroupBy(x => x.NoteId).ToDictionary(g => g.Key, g => g.OrderBy(x => x.IsOrphanJson).First());
             var ids = localMap.Keys.Union(driveMap.Keys).OrderBy(x => x).ToList();
             _parents.Clear();
@@ -1573,23 +1583,52 @@ public sealed class CloudDriveManagerWindow : Window
     private static DataGridTextColumn TextColumn(string h, string b, double w)
         => new() { Header = h, Binding = new Binding(b), Width = new DataGridLength(w), IsReadOnly = true };
 
-    private static Button CreateActionButton(string text)
+
+private static Button CreateActionButton(string text)
+{
+    var style = new Style(typeof(Button));
+    style.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(47, 53, 66))));
+    style.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
+    style.Setters.Add(new Setter(Control.BorderBrushProperty, new SolidColorBrush(Color.FromRgb(108, 132, 168))));
+    style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+    style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(14, 8, 14, 8)));
+    style.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 38d));
+    style.Setters.Add(new Setter(UIElement.OpacityProperty, 1d));
+    style.Setters.Add(new Setter(Control.TemplateProperty, CreateRoundedButtonTemplate()));
+    var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+    disabled.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(75, 81, 92))));
+    disabled.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(218, 224, 232))));
+    disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 1d));
+    style.Triggers.Add(disabled);
+    return new Button { Content = text, Margin = new Thickness(0, 0, 8, 0), Style = style };
+}
+
+private static ControlTemplate CreateRoundedButtonTemplate()
+{
+    var borderFactory = new FrameworkElementFactory(typeof(System.Windows.Controls.Border));
+    borderFactory.SetValue(System.Windows.Controls.Border.CornerRadiusProperty, new CornerRadius(12));
+    borderFactory.SetBinding(System.Windows.Controls.Border.BackgroundProperty, new Binding(nameof(Control.Background))
     {
-        var style = new Style(typeof(Button));
-        style.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(166, 172, 180))));
-        style.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.Black));
-        style.Setters.Add(new Setter(Control.BorderBrushProperty, Border));
-        style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
-        style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(12, 6, 12, 6)));
-        style.Setters.Add(new Setter(FrameworkElement.MinHeightProperty, 36d));
-        style.Setters.Add(new Setter(UIElement.OpacityProperty, 1d));
-        var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
-        disabled.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(112, 118, 126))));
-        disabled.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.Black));
-        disabled.Setters.Add(new Setter(UIElement.OpacityProperty, 1d));
-        style.Triggers.Add(disabled);
-        return new Button { Content = text, Margin = new Thickness(0, 0, 6, 0), Style = style };
-    }
+        RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+    });
+    borderFactory.SetBinding(System.Windows.Controls.Border.BorderBrushProperty, new Binding(nameof(Control.BorderBrush))
+    {
+        RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+    });
+    borderFactory.SetBinding(System.Windows.Controls.Border.BorderThicknessProperty, new Binding(nameof(Control.BorderThickness))
+    {
+        RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+    });
+    var presenterFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+    presenterFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+    presenterFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+    presenterFactory.SetBinding(ContentPresenter.MarginProperty, new Binding(nameof(Control.Padding))
+    {
+        RelativeSource = new RelativeSource(RelativeSourceMode.TemplatedParent)
+    });
+    borderFactory.AppendChild(presenterFactory);
+    return new ControlTemplate(typeof(Button)) { VisualTree = borderFactory };
+}
 
     private void ConfigureTextBox(TextBox textBox, double width, string toolTip)
     {

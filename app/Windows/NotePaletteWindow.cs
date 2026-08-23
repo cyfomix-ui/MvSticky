@@ -25,17 +25,21 @@ namespace MvSticky.Windows;
 
 public sealed class NotePaletteWindow : Window
 {
-    private readonly IReadOnlyList<StickyNote> _notes;
+    private IReadOnlyList<StickyNote> _notes;
     private readonly Dictionary<Guid, BitmapSource> _noteCaptures;
+    private readonly Func<IReadOnlyList<StickyNote>>? _liveNotesProvider;
+    private readonly Func<IReadOnlyDictionary<Guid, BitmapSource>>? _captureProvider;
     private readonly Action<Guid?> _hoverNote;
     private readonly Action<Guid> _activateNote;
     private readonly Action<Guid> _flashNote;
     private readonly Action<Guid> _deleteNote;
+    private readonly Action<Guid> _toggleThumbnailDisplay;
     private readonly Action<Guid, double, double, double, double, bool> _updateNoteLayout;
     private readonly Action _commitNoteLayoutChanges;
     private readonly Action<IReadOnlyCollection<Guid>> _bringNotesToFront;
     private readonly Action<IReadOnlyCollection<Guid>> _sendNotesToBack;
     private readonly Action<IReadOnlyCollection<Guid>> _toggleNotesVisibility;
+    private readonly Action<string>? _selectedNotesCommand;
     private readonly Canvas _mapCanvas;
     private readonly ListBox _listBox;
     private readonly Dictionary<Guid, Border> _mapMarkers = new();
@@ -60,8 +64,12 @@ public sealed class NotePaletteWindow : Window
         FontSize = 11
     };
     private Point _mobileInboxDragStart;
-    private bool _mobileInboxBusy;
+    private bool _mobileInboxReloadBusy;
+    private bool _mobileInboxOperationBusy;
     private bool _mobileInboxDragging;
+    private readonly Func<Guid, string, Task<bool>>? _assignLocalNoteToDevice;
+    private Point _paletteDragStart;
+    private Guid? _paletteDragNoteId;
     private bool _suppressListSelectionSync;
     private readonly HashSet<Guid> _selectedNoteIds = new();
     private readonly List<DraggedNoteState> _draggedNotes = new();
@@ -77,8 +85,11 @@ public sealed class NotePaletteWindow : Window
     };
     private Point _selectionStartMapPoint;
     private bool _isSelectionBoxActive;
+    private bool _ctrlSelectionClickActive;
     private Guid? _selectedNoteId;
     private Guid? _hoveredNoteId;
+    private Border? _mapNotePreview;
+    private Guid? _mapNotePreviewId;
     private StickyNote? _draggingNote;
     private Border? _draggingMarker;
     private Point _dragStartMapPoint;
@@ -120,17 +131,24 @@ public sealed class NotePaletteWindow : Window
         Action<Guid> activateNote,
         Action<Guid> flashNote,
         Action<Guid> deleteNote,
+        Action<Guid> toggleThumbnailDisplay,
         Action<Guid, double, double, double, double, bool> updateNoteLayout,
         Action commitNoteLayoutChanges,
         Action<IReadOnlyCollection<Guid>> bringNotesToFront,
         Action<IReadOnlyCollection<Guid>> sendNotesToBack,
         Action<IReadOnlyCollection<Guid>> toggleNotesVisibility,
+        Action<string>? selectedNotesCommand = null,
         ICloudTransferService? mobileInboxService = null,
         Func<IReadOnlySet<Guid>>? mobileInboxLocalIds = null,
         Func<CloudNoteDocument, int, int, Task<bool>>? placeMobileNote = null,
-        Action? openDriveManager = null)
+        Action? openDriveManager = null,
+        Func<Guid, string, Task<bool>>? assignLocalNoteToDevice = null,
+        Func<IReadOnlyList<StickyNote>>? liveNotesProvider = null,
+        Func<IReadOnlyDictionary<Guid, BitmapSource>>? captureProvider = null)
     {
         _notes = notes;
+        _liveNotesProvider = liveNotesProvider;
+        _captureProvider = captureProvider;
         _noteCaptures = noteCaptures is null
             ? new Dictionary<Guid, BitmapSource>()
             : new Dictionary<Guid, BitmapSource>(noteCaptures);
@@ -138,11 +156,13 @@ public sealed class NotePaletteWindow : Window
         _activateNote = activateNote;
         _flashNote = flashNote;
         _deleteNote = deleteNote;
+        _toggleThumbnailDisplay = toggleThumbnailDisplay;
         _updateNoteLayout = updateNoteLayout;
         _commitNoteLayoutChanges = commitNoteLayoutChanges;
         _bringNotesToFront = bringNotesToFront;
         _sendNotesToBack = sendNotesToBack;
         _toggleNotesVisibility = toggleNotesVisibility;
+        _selectedNotesCommand = selectedNotesCommand;
         _items = _notes
             .OrderByDescending(n => n.UpdatedAt)
             .Select((n, i) => new NotePaletteItem(n, i + 1))
@@ -151,6 +171,7 @@ public sealed class NotePaletteWindow : Window
         _mobileInboxLocalIds = mobileInboxLocalIds;
         _placeMobileNote = placeMobileNote;
         _openDriveManager = openDriveManager;
+        _assignLocalNoteToDevice = assignLocalNoteToDevice;
         _accountSession = mobileInboxService as ICloudAccountSessionService;
         _mobileInboxPanel = CreateMobileInboxPanel();
         _mobileInboxPanel.Visibility = Visibility.Collapsed;
@@ -168,6 +189,12 @@ public sealed class NotePaletteWindow : Window
         Topmost = true;
         Background = WindowBackground;
         Foreground = MainForeground;
+        PreviewKeyDown += (_, e) =>
+        {
+            if (e.Key != Key.F5) return;
+            RefreshPaletteFromLiveNotes();
+            e.Handled = true;
+        };
 
         var root = new Grid { Margin = new Thickness(12), Background = WindowBackground };
         root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
@@ -183,8 +210,9 @@ public sealed class NotePaletteWindow : Window
         var title = new TextBlock
         {
             Text = "MvSticky 付箋マップ",
-            FontSize = 17,
-            FontWeight = FontWeights.SemiBold,
+            FontSize = 21.5,
+            FontFamily = new FontFamily("Segoe UI Rounded"),
+            FontWeight = FontWeights.Bold,
             Foreground = MainForeground,
             VerticalAlignment = VerticalAlignment.Center
         };
@@ -257,7 +285,8 @@ public sealed class NotePaletteWindow : Window
 
             if (_listBox.SelectedItem is NotePaletteItem item)
             {
-                // 選択はマップとの同期だけに使い、別プレビューは開かない。
+                // リスト側へ選択が移ったら、マップ上の拡大プレビューは閉じる。
+                HideMapNotePreview();
                 SelectMapMarker(item.Id);
             }
         };
@@ -273,8 +302,26 @@ public sealed class NotePaletteWindow : Window
         {
             var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
             SetHoveredNote(item?.Id, scrollListIntoView: false);
+            if (_assignLocalNoteToDevice is not null && e.LeftButton == MouseButtonState.Pressed && _paletteDragNoteId.HasValue)
+            {
+                var current = e.GetPosition(_listBox);
+                if (Math.Abs(current.X - _paletteDragStart.X) >= SystemParameters.MinimumHorizontalDragDistance ||
+                    Math.Abs(current.Y - _paletteDragStart.Y) >= SystemParameters.MinimumVerticalDragDistance)
+                {
+                    var data = new DataObject();
+                    data.SetData("MvSticky.LocalNoteId", _paletteDragNoteId.Value.ToString("D"));
+                    DragDrop.DoDragDrop(_listBox, data, DragDropEffects.Copy);
+                    _paletteDragNoteId = null;
+                }
+            }
         };
         _listBox.MouseLeave += (_, _) => SetHoveredNote(null, scrollListIntoView: false);
+        _listBox.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
+            _paletteDragNoteId = item?.Id;
+            _paletteDragStart = e.GetPosition(_listBox);
+        };
         _listBox.PreviewMouseLeftButtonUp += (_, e) =>
         {
             var item = GetPaletteItemFromSource(e.OriginalSource as DependencyObject);
@@ -282,6 +329,7 @@ public sealed class NotePaletteWindow : Window
             {
                 SelectMapMarker(item.Id);
             }
+            _paletteDragNoteId = null;
         };
         _listBox.PreviewMouseRightButtonUp += (_, e) =>
         {
@@ -482,7 +530,7 @@ public sealed class NotePaletteWindow : Window
         };
 
         var borderFactory = new FrameworkElementFactory(typeof(Border));
-        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(8));
+        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(14));
         borderFactory.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Background))
         {
             RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
@@ -511,6 +559,29 @@ public sealed class NotePaletteWindow : Window
         };
 
         return button;
+    }
+
+    private static ControlTemplate CreateRoundMiniButtonTemplate()
+    {
+        var borderFactory = new FrameworkElementFactory(typeof(Border));
+        borderFactory.SetValue(Border.CornerRadiusProperty, new CornerRadius(10));
+        borderFactory.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Button.Background))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        borderFactory.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Button.BorderBrush))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        borderFactory.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Button.BorderThickness))
+        {
+            RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent)
+        });
+        var presenterFactory = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenterFactory.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenterFactory.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        borderFactory.AppendChild(presenterFactory);
+        return new ControlTemplate(typeof(Button)) { VisualTree = borderFactory };
     }
 
     private Button CreateSmartphoneNotesButton()
@@ -553,7 +624,18 @@ public sealed class NotePaletteWindow : Window
             return;
         }
 
-        var window = new NewMobileNotesWindow(_mobileInboxService, _mobileInboxLocalIds, _placeMobileNote)
+        async Task<bool> PlaceAndRefreshAsync(CloudNoteDocument note, int x, int y)
+        {
+            var placed = await _placeMobileNote(note, x, y);
+            if (placed)
+            {
+                RefreshPaletteFromLiveNotes();
+                await ReloadMobileInboxAsync();
+            }
+            return placed;
+        }
+
+        var window = new NewMobileNotesWindow(_mobileInboxService, _mobileInboxLocalIds, PlaceAndRefreshAsync, _assignLocalNoteToDevice)
         {
             Owner = this,
             ShowInTaskbar = false,
@@ -723,12 +805,18 @@ public sealed class NotePaletteWindow : Window
         var refresh = new Button
         {
             Content = "↻",
-            Width = 28,
-            Height = 28,
+            Width = 32,
+            Height = 32,
             Margin = new Thickness(8, 0, 0, 0),
             HorizontalAlignment = HorizontalAlignment.Right,
             VerticalAlignment = VerticalAlignment.Center,
-            ToolTip = UiText.T("スマホ付箋を更新", "Refresh mobile notes")
+            ToolTip = UiText.T("スマホ付箋を更新", "Refresh mobile notes"),
+            Background = new SolidColorBrush(Color.FromRgb(45, 52, 64)),
+            Foreground = MainForeground,
+            BorderBrush = new SolidColorBrush(Color.FromRgb(103, 124, 156)),
+            BorderThickness = new Thickness(1),
+            FontWeight = FontWeights.Bold,
+            Template = CreateRoundMiniButtonTemplate()
         };
         refresh.Click += async (_, _) => await ReloadMobileInboxAsync();
         DockPanel.SetDock(refresh, Dock.Right);
@@ -762,7 +850,7 @@ public sealed class NotePaletteWindow : Window
 
     private async Task ReloadMobileInboxAsync()
     {
-        if (_mobileInboxService is null || _mobileInboxLocalIds is null || _placeMobileNote is null || _mobileInboxBusy)
+        if (_mobileInboxService is null || _mobileInboxLocalIds is null || _placeMobileNote is null || _mobileInboxReloadBusy)
         {
             return;
         }
@@ -774,7 +862,7 @@ public sealed class NotePaletteWindow : Window
             .ToList();
         RenderMobileInbox(cache, fromCache: true);
 
-        _mobileInboxBusy = true;
+        _mobileInboxReloadBusy = true;
         _mobileInboxStatus.Text = cache.Count == 0
             ? UiText.T("Drive上の新規スマホ付箋を確認中…", "Checking new mobile notes on Drive...")
             : UiText.T($"キャッシュ {cache.Count}件を表示中 / Drive更新確認中…", $"Showing {cache.Count} cached item(s) / checking Drive...");
@@ -786,8 +874,6 @@ public sealed class NotePaletteWindow : Window
                 .ToList();
             var cachedById = cache.ToDictionary(x => x.NoteId);
             var merged = new List<MobileNotesInboxCacheEntry>();
-            var changed = false;
-
             foreach (var info in remote)
             {
                 var remoteStamp = MobileNotesInboxCacheService.GetRemoteStamp(info);
@@ -809,14 +895,14 @@ public sealed class NotePaletteWindow : Window
                     Document = doc,
                     PreviewBytes = preview
                 });
-                changed = true;
                 RenderMobileInbox(merged, fromCache: false);
             }
 
-            if (merged.Count != cache.Count || cache.Any(x => merged.All(y => y.NoteId != x.NoteId))) changed = true;
+            // Drive更新中にPCへ配置された付箋が遅い応答で一覧へ戻らないよう、最新IDで再フィルタする。
+            var latestLocalIds = _mobileInboxLocalIds();
+            merged = merged.Where(x => !latestLocalIds.Contains(x.NoteId)).ToList();
             MobileNotesInboxCacheService.Save(merged);
-            if (changed || cache.Count == 0) RenderMobileInbox(merged, fromCache: false);
-            else SetMobileInboxStatus(merged.Count, UiText.T("最新です", "Up to date"));
+            RenderMobileInbox(merged, fromCache: false);
         }
         catch (Exception ex)
         {
@@ -826,7 +912,7 @@ public sealed class NotePaletteWindow : Window
         }
         finally
         {
-            _mobileInboxBusy = false;
+            _mobileInboxReloadBusy = false;
         }
     }
 
@@ -850,22 +936,24 @@ public sealed class NotePaletteWindow : Window
 
     private FrameworkElement CreateMobileInboxCard(CloudNoteDocument note, byte[]? previewBytes)
     {
+        var deviceName = MobileDevicePresentation.DetectDeviceName(note);
         var border = new Border
         {
-            Width = 104,
-            Height = 108,
+            Width = 116,
+            Height = 118,
             Margin = new Thickness(4),
             Padding = new Thickness(4),
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Color.FromRgb(162, 202, 188)),
-            Background = TryBrush(note.Color, Color.FromRgb(225, 245, 232)),
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(2),
+            BorderBrush = MobileDevicePresentation.GetDeviceBorderBrush(deviceName),
+            Background = MobileDevicePresentation.GetDeviceCardBrush(deviceName),
             Tag = note,
-            Cursor = Cursors.Hand,
-            ToolTip = UiText.T("掴んで実モニターへ配置", "Drag onto a display")
+            Cursor = Cursors.Arrow,
+            ToolTip = UiText.T("付箋全体をドラッグして実モニターへ配置", "Drag the whole note onto a display")
         };
         var grid = new Grid();
         grid.RowDefinitions.Add(new RowDefinition { Height = new GridLength(62) });
+        grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
@@ -904,6 +992,16 @@ public sealed class NotePaletteWindow : Window
             MaxHeight = 26
         };
         Grid.SetRow(title, 1);
+        var deviceTag = new TextBlock
+        {
+            Text = deviceName,
+            FontSize = 8.4,
+            FontWeight = FontWeights.SemiBold,
+            Foreground = Brushes.Black,
+            TextTrimming = TextTrimming.CharacterEllipsis,
+            MaxWidth = 98
+        };
+        Grid.SetRow(deviceTag, 2);
         var hint = new TextBlock
         {
             Text = UiText.T("D&D", "D&D"),
@@ -911,15 +1009,20 @@ public sealed class NotePaletteWindow : Window
             Foreground = new SolidColorBrush(Color.FromRgb(36, 96, 76)),
             HorizontalAlignment = HorizontalAlignment.Right
         };
-        Grid.SetRow(hint, 2);
+        Grid.SetRow(hint, 3);
         grid.Children.Add(title);
+        grid.Children.Add(deviceTag);
         grid.Children.Add(hint);
         border.Child = grid;
 
-        border.PreviewMouseLeftButtonDown += (_, e) => _mobileInboxDragStart = e.GetPosition(border);
+        border.PreviewMouseLeftButtonDown += (_, e) =>
+        {
+            if (e.ChangedButton != MouseButton.Left) return;
+            _mobileInboxDragStart = e.GetPosition(border);
+        };
         border.PreviewMouseMove += async (_, e) =>
         {
-            if (e.LeftButton != MouseButtonState.Pressed || _mobileInboxBusy || _mobileInboxDragging || _placeMobileNote is null)
+            if (e.LeftButton != MouseButtonState.Pressed || _mobileInboxOperationBusy || _mobileInboxDragging || _placeMobileNote is null)
             {
                 return;
             }
@@ -932,6 +1035,13 @@ public sealed class NotePaletteWindow : Window
             }
 
             _mobileInboxDragging = true;
+            GiveFeedbackEventHandler feedback = (_, args) =>
+            {
+                Mouse.SetCursor(Cursors.SizeAll);
+                args.UseDefaultCursors = false;
+                args.Handled = true;
+            };
+            border.GiveFeedback += feedback;
             try
             {
                 var data = new DataObject();
@@ -941,19 +1051,94 @@ public sealed class NotePaletteWindow : Window
                 if (effect == DragDropEffects.None)
                 {
                     var px = WinFormsControl.MousePosition;
-                    var placed = await _placeMobileNote(note, px.X, px.Y);
-                    if (placed)
+                    if (!IsScreenPointInsidePaletteWindow(px.X, px.Y))
                     {
-                        await ReloadMobileInboxAsync();
+                        _mobileInboxStatus.Text = UiText.T("PCへ付箋を展開中…", "Placing note on PC...");
+                        var placed = await _placeMobileNote(note, px.X, px.Y);
+                        if (placed)
+                        {
+                            // Drive再読込を待たず、配置済みIDでキャッシュを即時除外して表示を確定する。
+                            var latestLocalIds = _mobileInboxLocalIds?.Invoke() ?? new HashSet<Guid>();
+                            var remaining = MobileNotesInboxCacheService.Load()
+                                .Where(x => !latestLocalIds.Contains(x.NoteId))
+                                .ToList();
+                            MobileNotesInboxCacheService.Save(remaining);
+                            RenderMobileInbox(remaining, fromCache: true);
+                            RefreshPaletteFromLiveNotes();
+                        }
                     }
                 }
             }
             finally
             {
+                border.GiveFeedback -= feedback;
                 _mobileInboxDragging = false;
+                Cursor = Cursors.Arrow;
+                Mouse.SetCursor(Cursors.Arrow);
             }
         };
+        border.MouseRightButtonUp += (_, e) =>
+        {
+            ShowMobileInboxDriveDeleteMenu(border, note);
+            e.Handled = true;
+        };
         return border;
+    }
+
+    private bool IsScreenPointInsidePaletteWindow(int screenX, int screenY)
+    {
+        var source = PresentationSource.FromVisual(this);
+        if (source?.CompositionTarget is null) return false;
+        var topLeft = PointToScreen(new Point(0, 0));
+        var bottomRight = PointToScreen(new Point(ActualWidth, ActualHeight));
+        return screenX >= topLeft.X && screenX <= bottomRight.X && screenY >= topLeft.Y && screenY <= bottomRight.Y;
+    }
+
+    private void ShowMobileInboxDriveDeleteMenu(FrameworkElement target, CloudNoteDocument note)
+    {
+        if (_mobileInboxService is null) return;
+        var menu = new ContextMenu
+        {
+            Background = WindowBackground,
+            Foreground = MainForeground,
+            BorderBrush = PanelBorder,
+            Padding = new Thickness(3)
+        };
+        var delete = new MenuItem { Header = UiText.T("ドライブ上から削除", "Delete from Drive") };
+        delete.Click += async (_, _) =>
+        {
+            var answer = MessageBox.Show(
+                this,
+                UiText.T("このスマホ付箋をGoogle Drive上から削除しますか？\nPCへ配置済みの付箋は削除しません。", "Delete this mobile note from Google Drive?\nA note already placed on the PC will not be deleted."),
+                "MvSticky",
+                MessageBoxButton.YesNo,
+                MessageBoxImage.Warning);
+            if (answer != MessageBoxResult.Yes) return;
+            Cursor = Cursors.Wait;
+            _mobileInboxOperationBusy = true;
+            try
+            {
+                var result = await _mobileInboxService.DeleteManagedNoteAsync(note.NoteId, null, CancellationToken.None);
+                if (!result.Success) throw new InvalidOperationException(result.ErrorMessage);
+                var remaining = MobileNotesInboxCacheService.Load().Where(x => x.NoteId != note.NoteId).ToList();
+                MobileNotesInboxCacheService.Save(remaining);
+                RenderMobileInbox(remaining, fromCache: true);
+                _mobileInboxStatus.Text = UiText.T("Drive上から削除しました。スマホ付箋一覧を更新しました。", "Deleted from Drive. The mobile note list was updated.");
+            }
+            catch (Exception ex)
+            {
+                MessageBox.Show(this, ex.Message, "MvSticky", MessageBoxButton.OK, MessageBoxImage.Warning);
+            }
+            finally
+            {
+                _mobileInboxOperationBusy = false;
+                Cursor = Cursors.Arrow;
+            }
+        };
+        menu.Items.Add(delete);
+        menu.PlacementTarget = target;
+        menu.Placement = PlacementMode.MousePoint;
+        menu.IsOpen = true;
     }
 
     private static Brush TryBrush(string? value, Color fallback)
@@ -1002,6 +1187,7 @@ public sealed class NotePaletteWindow : Window
         var placed = await _placeMobileNote(note, (int)Math.Round(device.X), (int)Math.Round(device.Y));
         if (placed)
         {
+            RefreshPaletteFromLiveNotes();
             await ReloadMobileInboxAsync();
         }
 
@@ -1023,6 +1209,48 @@ public sealed class NotePaletteWindow : Window
         y = Math.Max(_mapVirtualTop, Math.Min(_mapVirtualBottom, y));
         dip = new Point(x, y);
         return true;
+    }
+
+    private void ShowSelectedNotesContextMenu(FrameworkElement placementTarget)
+    {
+        var menu = new ContextMenu
+        {
+            Background = WindowBackground,
+            Foreground = MainForeground,
+            BorderBrush = PanelBorder,
+            FontSize = 13,
+            Padding = new Thickness(3),
+            PlacementTarget = placementTarget,
+            Placement = PlacementMode.MousePoint
+        };
+
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を上端合わせ", "Align selected notes to top"), "AlignTop", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を左端合わせ", "Align selected notes to left"), "AlignLeft", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を右端合わせ", "Align selected notes to right"), "AlignRight", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を下端合わせ", "Align selected notes to bottom"), "AlignBottom", _selectedNoteIds.Count >= 2);
+        menu.Items.Add(new Separator());
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋幅合わせ", "Match selected note width"), "MatchWidth", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋高さ合わせ", "Match selected note height"), "MatchHeight", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("均等割", "Distribute evenly"), "Distribute", _selectedNoteIds.Count >= 3);
+        menu.IsOpen = true;
+    }
+
+    private void AddSelectedNotesCommandMenuItem(ContextMenu menu, string text, string command, bool enabled)
+    {
+        var item = new MenuItem
+        {
+            Header = text,
+            IsEnabled = enabled,
+            Background = WindowBackground,
+            Foreground = MainForeground,
+            Padding = new Thickness(12, 6, 12, 6)
+        };
+        item.Click += (_, _) =>
+        {
+            _selectedNotesCommand?.Invoke(command);
+            Dispatcher.BeginInvoke(new Action(RefreshPaletteFromLiveNotes), System.Windows.Threading.DispatcherPriority.Background);
+        };
+        menu.Items.Add(item);
     }
 
     private void ShowPaletteItemContextMenu(NotePaletteItem item)
@@ -1077,6 +1305,47 @@ public sealed class NotePaletteWindow : Window
         menu.PlacementTarget = _listBox;
         menu.Placement = PlacementMode.MousePoint;
         menu.IsOpen = true;
+    }
+
+    public void RefreshFromLiveNotes()
+    {
+        RefreshPaletteFromLiveNotes();
+    }
+
+    private void RefreshPaletteFromLiveNotes()
+    {
+        var selectedId = (_listBox.SelectedItem as NotePaletteItem)?.Id;
+        if (_liveNotesProvider is not null)
+        {
+            _notes = _liveNotesProvider()
+                .GroupBy(n => n.Id)
+                .Select(g => g.First())
+                .ToList();
+        }
+        if (_captureProvider is not null)
+        {
+            _noteCaptures.Clear();
+            foreach (var pair in _captureProvider())
+            {
+                _noteCaptures[pair.Key] = pair.Value;
+            }
+        }
+        _selectedNoteIds.RemoveWhere(id => _notes.All(n => n.Id != id));
+        if (_selectedNoteId.HasValue && _notes.All(n => n.Id != _selectedNoteId.Value))
+        {
+            _selectedNoteId = null;
+        }
+        _items.Clear();
+        _items.AddRange(_notes
+            .OrderByDescending(n => n.UpdatedAt)
+            .Select((n, i) => new NotePaletteItem(n, i + 1)));
+        _listBox.ItemsSource = null;
+        _listBox.ItemsSource = _items;
+        if (selectedId.HasValue)
+        {
+            _listBox.SelectedItem = _items.FirstOrDefault(x => x.Id == selectedId.Value);
+        }
+        RenderMap();
     }
 
     private void RenderMap()
@@ -1165,8 +1434,12 @@ public sealed class NotePaletteWindow : Window
 
         foreach (var note in _notes)
         {
-            var nw = Math.Max(10, note.Width * scale);
-            var nh = Math.Max(8, note.Height * scale);
+            // notes.json の Width/Height は通常表示サイズを保持する。付箋マップでは
+            // 現在の表示モードに合わせた実配置サイズを描画する。
+            var displayWidth = GetDisplayedNoteWidth(note);
+            var displayHeight = GetDisplayedNoteHeight(note);
+            var nw = Math.Max(10, displayWidth * scale);
+            var nh = Math.Max(8, displayHeight * scale);
             var highlighted = _hoveredNoteId == note.Id || _selectedNoteIds.Contains(note.Id);
             var markerContent = new Grid
             {
@@ -1236,6 +1509,8 @@ public sealed class NotePaletteWindow : Window
                 var ctrlOnly = (modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == ModifierKeys.Control;
                 if (ctrlOnly)
                 {
+                    _ctrlSelectionClickActive = true;
+                    HideMapNotePreview();
                     ToggleSelection(note.Id);
                     e.Handled = true;
                     return;
@@ -1277,6 +1552,15 @@ public sealed class NotePaletteWindow : Window
             };
             marker.MouseLeftButtonUp += (_, e) =>
             {
+                if (_ctrlSelectionClickActive)
+                {
+                    _ctrlSelectionClickActive = false;
+                    HideMapNotePreview();
+                    SetHoveredNote(marker.IsMouseOver ? note.Id : null, scrollListIntoView: false);
+                    e.Handled = true;
+                    return;
+                }
+
                 if (_draggingNote is not null && ReferenceEquals(_draggingMarker, marker))
                 {
                     _endingMarkerDrag = true;
@@ -1324,12 +1608,14 @@ public sealed class NotePaletteWindow : Window
                     else if (e.ClickCount >= 2)
                     {
                         ClearMarkerDragState();
-                        _activateNote(clickedNoteId);
-                        Close();
+                        HideMapNotePreview();
+                        _toggleThumbnailDisplay(clickedNoteId);
+                        Dispatcher.BeginInvoke(new Action(RefreshPaletteFromLiveNotes), System.Windows.Threading.DispatcherPriority.Background);
                     }
                     else
                     {
                         ClearMarkerDragState();
+                        ShowMapNotePreview(clickedNoteId, e.GetPosition(_mapCanvas));
                     }
 
                     SetHoveredNote(marker.IsMouseOver ? clickedNoteId : null, scrollListIntoView: marker.IsMouseOver);
@@ -1341,6 +1627,7 @@ public sealed class NotePaletteWindow : Window
             };
             marker.MouseRightButtonUp += (_, e) =>
             {
+                HideMapNotePreview();
                 if (!_selectedNoteIds.Contains(note.Id))
                 {
                     SetSingleSelection(note.Id);
@@ -1351,7 +1638,14 @@ public sealed class NotePaletteWindow : Window
                     UpdateListSelectionFromPrimarySelection();
                     UpdateMapMarkerHighlights();
                 }
-                ShowPaletteItemContextMenu(_items.FirstOrDefault(x => x.Id == note.Id) ?? new NotePaletteItem(note, 0));
+                if (_selectedNoteIds.Count >= 2)
+                {
+                    ShowSelectedNotesContextMenu(marker);
+                }
+                else
+                {
+                    ShowPaletteItemContextMenu(_items.FirstOrDefault(x => x.Id == note.Id) ?? new NotePaletteItem(note, 0));
+                }
                 e.Handled = true;
             };
             marker.LostMouseCapture += (_, _) =>
@@ -1387,6 +1681,107 @@ public sealed class NotePaletteWindow : Window
         UpdateMapMarkerHighlights();
     }
 
+    private static double GetDisplayedNoteWidth(StickyNote note)
+    {
+        var mode = note.DisplayCycleMode?.Trim();
+        if (string.Equals(mode, "Thumbnail", StringComparison.OrdinalIgnoreCase))
+        {
+            return 128.0;
+        }
+        if (string.Equals(mode, "DoubleSize", StringComparison.OrdinalIgnoreCase))
+        {
+            return Math.Max(1.0, note.Width) * 2.0;
+        }
+        return Math.Max(1.0, note.Width);
+    }
+
+    private static double GetDisplayedNoteHeight(StickyNote note)
+    {
+        var mode = note.DisplayCycleMode?.Trim();
+        if (string.Equals(mode, "Thumbnail", StringComparison.OrdinalIgnoreCase))
+        {
+            return 128.0;
+        }
+        if (string.Equals(mode, "DoubleSize", StringComparison.OrdinalIgnoreCase))
+        {
+            return Math.Max(1.0, note.Height) * 2.0;
+        }
+        return Math.Max(1.0, note.Height);
+    }
+
+    private void ShowMapNotePreview(Guid noteId, Point anchorPoint)
+    {
+        HideMapNotePreview();
+        if (!_noteCaptures.TryGetValue(noteId, out var capture))
+        {
+            return;
+        }
+
+        var availableWidth = Math.Max(160.0, _mapCanvas.ActualWidth - 24.0);
+        var availableHeight = Math.Max(120.0, _mapCanvas.ActualHeight - 24.0);
+        var aspect = capture.PixelHeight > 0 ? (double)capture.PixelWidth / capture.PixelHeight : 1.0;
+        var previewWidth = Math.Min(520.0, availableWidth * 0.62);
+        var previewHeight = previewWidth / Math.Max(0.1, aspect);
+        if (previewHeight > Math.Min(420.0, availableHeight * 0.72))
+        {
+            previewHeight = Math.Min(420.0, availableHeight * 0.72);
+            previewWidth = previewHeight * Math.Max(0.1, aspect);
+        }
+
+        var image = new Image
+        {
+            Source = capture,
+            Stretch = Stretch.Uniform,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            VerticalAlignment = VerticalAlignment.Stretch,
+            IsHitTestVisible = false
+        };
+        RenderOptions.SetBitmapScalingMode(image, BitmapScalingMode.HighQuality);
+
+        _mapNotePreview = new Border
+        {
+            Width = Math.Max(120.0, previewWidth),
+            Height = Math.Max(90.0, previewHeight),
+            BorderBrush = OrangeAccent,
+            BorderThickness = new Thickness(3),
+            Background = new SolidColorBrush(Color.FromRgb(13, 14, 18)),
+            Padding = new Thickness(4),
+            CornerRadius = new CornerRadius(4),
+            Child = image,
+            IsHitTestVisible = false
+        };
+        _mapNotePreviewId = noteId;
+        Panel.SetZIndex(_mapNotePreview, 10000);
+
+        const double gap = 14.0;
+        var left = anchorPoint.X + gap;
+        var top = anchorPoint.Y + gap;
+        if (left + _mapNotePreview.Width > _mapCanvas.ActualWidth - 8)
+        {
+            left = anchorPoint.X - _mapNotePreview.Width - gap;
+        }
+        if (top + _mapNotePreview.Height > _mapCanvas.ActualHeight - 8)
+        {
+            top = anchorPoint.Y - _mapNotePreview.Height - gap;
+        }
+        left = Math.Max(8, Math.Min(left, Math.Max(8, _mapCanvas.ActualWidth - _mapNotePreview.Width - 8)));
+        top = Math.Max(8, Math.Min(top, Math.Max(8, _mapCanvas.ActualHeight - _mapNotePreview.Height - 8)));
+
+        Canvas.SetLeft(_mapNotePreview, left);
+        Canvas.SetTop(_mapNotePreview, top);
+        _mapCanvas.Children.Add(_mapNotePreview);
+    }
+
+    private void HideMapNotePreview()
+    {
+        if (_mapNotePreview is not null)
+        {
+            _mapCanvas.Children.Remove(_mapNotePreview);
+        }
+        _mapNotePreview = null;
+        _mapNotePreviewId = null;
+    }
+
     private void BeginMarkerDrag(StickyNote clickedNote, Border clickedMarker, Point startPoint)
     {
         _draggedNotes.Clear();
@@ -1406,8 +1801,8 @@ public sealed class NotePaletteWindow : Window
         var dragNotes = GetNotesToDrag(clickedNote);
         _dragGroupMinLeft = dragNotes.Min(n => n.Left);
         _dragGroupMinTop = dragNotes.Min(n => n.Top);
-        _dragGroupMaxRight = dragNotes.Max(n => n.Left + n.Width);
-        _dragGroupMaxBottom = dragNotes.Max(n => n.Top + n.Height);
+        _dragGroupMaxRight = dragNotes.Max(n => n.Left + GetDisplayedNoteWidth(n));
+        _dragGroupMaxBottom = dragNotes.Max(n => n.Top + GetDisplayedNoteHeight(n));
 
         foreach (var note in dragNotes)
         {
@@ -1558,6 +1953,8 @@ public sealed class NotePaletteWindow : Window
             return;
         }
 
+        HideMapNotePreview();
+
         var modifiers = Keyboard.Modifiers;
         var ctrlShift = (modifiers & (ModifierKeys.Control | ModifierKeys.Shift)) == (ModifierKeys.Control | ModifierKeys.Shift);
         if (ctrlShift)
@@ -1663,6 +2060,7 @@ public sealed class NotePaletteWindow : Window
 
     private void ClearSelection()
     {
+        HideMapNotePreview();
         _selectedNoteIds.Clear();
         _selectedNoteId = null;
         UpdateListSelectionFromPrimarySelection();

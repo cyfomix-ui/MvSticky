@@ -102,6 +102,8 @@ public sealed class CloudNoteDocument
     public IReadOnlyList<CloudOverlayItem> OverlayItems { get; init; } = Array.Empty<CloudOverlayItem>();
     public string ApplicationVersion { get; init; } = string.Empty;
     public string SourceClient { get; init; } = string.Empty;
+    public string SourceDeviceName { get; init; } = string.Empty;
+    public string TargetDeviceName { get; init; } = string.Empty;
 }
 
 public sealed class CloudOverlayPoint

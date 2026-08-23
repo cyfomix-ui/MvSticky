@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Globalization;
 using System.Threading;
 using System.Threading.Tasks;
@@ -23,6 +23,8 @@ public sealed class SettingsWindow : Window
     private readonly ComboBox _fontFamilyBox;
     private readonly TextBox _fontSizeBox;
     private readonly TextBox _fontColorBox;
+    private readonly TextBox _thumbnailHoverScaleBox;
+    private readonly CheckBox _thumbnailHoverPreviewEnabled;
     private readonly TextBox _stickySaverMinutesBox;
     private readonly ComboBox _stickySaverOpacityBox;
     private readonly CheckBox _cloudEnabled;
@@ -61,6 +63,8 @@ public sealed class SettingsWindow : Window
         _fontFamilyBox = CreateFontComboBox(_settings.DefaultFontFamily);
         _fontSizeBox = CreateTextBox(_settings.DefaultFontSize.ToString(CultureInfo.InvariantCulture));
         _fontColorBox = CreateTextBox(_settings.DefaultFontColor);
+        _thumbnailHoverScaleBox = CreateTextBox(Math.Clamp(_settings.ThumbnailHoverScale, 0.25, 4.0).ToString("0.##", CultureInfo.InvariantCulture));
+        _thumbnailHoverPreviewEnabled = CreateCheckBox(UiText.T("プレビューを表示する", "Show thumbnail preview"), _settings.ThumbnailHoverPreviewEnabled);
         _stickySaverMinutesBox = CreateTextBox(Math.Clamp(_settings.StickySaverIdleMinutes, 1, 1440).ToString(CultureInfo.InvariantCulture));
         _stickySaverOpacityBox = CreateStickySaverOpacityComboBox(Math.Clamp(_settings.StickySaverOpacityPercent, 10, 90));
         _cloudEnabled = CreateCheckBox(UiText.T("Cloud転送をする", "Enable Cloud transfer"), _settings.CloudTransferEnabled);
@@ -96,6 +100,9 @@ public sealed class SettingsWindow : Window
         panel.Children.Add(CreateRow(UiText.T("既定フォント", "Default font"), _fontFamilyBox));
         panel.Children.Add(CreateRow(UiText.T("既定フォントサイズ", "Default font size"), _fontSizeBox));
         panel.Children.Add(CreateRow(UiText.T("既定フォント色", "Default font color"), CreateColorPickerEditor(_fontColorBox)));
+        panel.Children.Add(CreateRow(UiText.T("サムネイル表示", "Thumbnail display"), _thumbnailHoverPreviewEnabled));
+        panel.Children.Add(CreateRow(UiText.T("サムネイル ホーバー倍率", "Thumbnail hover scale"), _thumbnailHoverScaleBox));
+        panel.Children.Add(new TextBlock { Text = UiText.T("「プレビューを表示する」がONの場合、サムネイル付箋へマウスを置くとカーソル付近に内容を指定倍率で表示します（0.25～4.0、既定1.0）。", "When Show thumbnail preview is enabled, hovering over a thumbnail note shows its contents near the pointer at this scale (0.25-4.0, default 1.0)."), Foreground = SubForeground, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap });
         panel.Children.Add(CreateRow(UiText.T("付箋セーバー待機時間（分）", "Sticky saver idle time (minutes)"), _stickySaverMinutesBox));
         panel.Children.Add(CreateRow(UiText.T("付箋透過度", "Sticky saver opacity"), _stickySaverOpacityBox));
         panel.Children.Add(new TextBlock { Text = UiText.T("付箋セーバーが有効な場合、操作がない状態が指定時間続くと、付箋を10%ずつ段階的に薄くし、設定した表示濃度で停止します。", "When Sticky Saver is enabled, inactive notes fade in 10% steps and stop at the configured opacity."), Foreground = SubForeground, Margin = new Thickness(0, 6, 0, 0), TextWrapping = TextWrapping.Wrap });
@@ -184,12 +191,13 @@ public sealed class SettingsWindow : Window
         if (!TryReadDouble(_widthBox.Text, 180, 1200, out var width)) { MessageBox.Show(UiText.T("付箋幅は 180〜1200 の数値で指定してください。", "Enter a note width from 180 to 1200."), "MvSticky"); return; }
         if (!TryReadDouble(_heightBox.Text, 120, 900, out var height)) { MessageBox.Show(UiText.T("付箋高さは 120〜900 の数値で指定してください。", "Enter a note height from 120 to 900."), "MvSticky"); return; }
         if (!TryReadDouble(_fontSizeBox.Text, 8, 72, out var fontSize)) { MessageBox.Show(UiText.T("フォントサイズは 8〜72 の数値で指定してください。", "Enter a font size from 8 to 72."), "MvSticky"); return; }
+        if (!TryReadDouble(_thumbnailHoverScaleBox.Text, 0.25, 4.0, out var thumbnailHoverScale)) { MessageBox.Show(UiText.T("サムネイル ホーバー倍率は 0.25～4.0 の数値で指定してください。", "Enter a thumbnail hover scale from 0.25 to 4.0."), "MvSticky"); return; }
         if (!int.TryParse(_stickySaverMinutesBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var stickySaverMinutes) || stickySaverMinutes < 1 || stickySaverMinutes > 1440) { MessageBox.Show(UiText.T("付箋セーバー待機時間は1～1440分の整数で指定してください。", "Enter a Sticky Saver idle time from 1 to 1440 minutes."), "MvSticky"); return; }
         if (_stickySaverOpacityBox.SelectedValue is not int stickySaverOpacity || stickySaverOpacity < 10 || stickySaverOpacity > 90 || stickySaverOpacity % 10 != 0) { MessageBox.Show(UiText.T("付箋透過度は90%～10%を10%刻みで指定してください。", "Choose a Sticky Saver opacity from 90% to 10% in 10% steps."), "MvSticky"); return; }
         if (!int.TryParse(_limitBox.Text, NumberStyles.Integer, CultureInfo.InvariantCulture, out var limit) || limit < 1 || limit > 256) { MessageBox.Show(UiText.T("転送上限は1～256MBの整数で指定してください。", "Enter an integer Cloud limit from 1 to 256 MB."), "MvSticky"); return; }
         var fontColor = string.IsNullOrWhiteSpace(_fontColorBox.Text) ? "#FF262219" : _fontColorBox.Text.Trim();
         try { _ = ColorConverter.ConvertFromString(fontColor); } catch { MessageBox.Show(UiText.T("フォント色は #FF262219 のような形式で指定してください。", "Enter the font color in a format such as #FF262219."), "MvSticky"); return; }
-        _settings.DefaultNoteWidth = width; _settings.DefaultNoteHeight = height; _settings.DefaultFontFamily = string.IsNullOrWhiteSpace(_fontFamilyBox.Text) ? "Yu Gothic UI" : _fontFamilyBox.Text.Trim(); _settings.DefaultFontSize = fontSize; _settings.DefaultFontColor = fontColor; _settings.StickySaverIdleMinutes = stickySaverMinutes; _settings.StickySaverOpacityPercent = stickySaverOpacity;
+        _settings.DefaultNoteWidth = width; _settings.DefaultNoteHeight = height; _settings.DefaultFontFamily = string.IsNullOrWhiteSpace(_fontFamilyBox.Text) ? "Yu Gothic UI" : _fontFamilyBox.Text.Trim(); _settings.DefaultFontSize = fontSize; _settings.DefaultFontColor = fontColor; _settings.ThumbnailHoverScale = thumbnailHoverScale; _settings.ThumbnailHoverPreviewEnabled = _thumbnailHoverPreviewEnabled.IsChecked == true; _settings.StickySaverIdleMinutes = stickySaverMinutes; _settings.StickySaverOpacityPercent = stickySaverOpacity;
         if (GoogleOAuthConfiguration.IsOfficialCloudBuild)
         {
             _settings.CloudTransferEnabled = _cloudEnabled.IsChecked == true; _settings.CloudProvider = "GoogleDrive"; _settings.CloudIncludeImages = _includeImages.IsChecked == true; _settings.CloudIncludeDocuments = _includeDocuments.IsChecked == true; _settings.CloudIncludeAudio = _includeAudio.IsChecked == true; _settings.CloudIncludeVideo = _includeVideo.IsChecked == true; _settings.CloudIncludeOtherMedia = _includeOther.IsChecked == true; _settings.CloudIncludePwaPreview = _includePwaPreview.IsChecked == true; _settings.CloudTransferLimitMb = limit;

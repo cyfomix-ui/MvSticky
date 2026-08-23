@@ -30,6 +30,7 @@ public sealed class StickyNote
     public bool IsUserSized { get; set; } = false;
     public bool Topmost { get; set; } = false;
     public bool IsEditMode { get; set; } = false;
+    public string DisplayCycleMode { get; set; } = "Normal";
     public bool StickySaverDisabled { get; set; } = false;
     public int ManualOpacityPercent { get; set; } = 0;
     public double PanelOpacity { get; set; } = 1.0;
@@ -55,4 +56,6 @@ public sealed class StickyNote
     public bool CloudFileExists { get; set; } = false;
     public int CloudSyncProgressPercent { get; set; } = 0;
     public string CloudAccountKey { get; set; } = string.Empty;
+    public string SourceDeviceName { get; set; } = string.Empty;
+    public string TargetDeviceName { get; set; } = string.Empty;
 }

@@ -187,8 +187,13 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private bool _isSelectedForResize;
     private bool _isUserResizingWindow;
     private StickyDisplayCycleMode _displayCycleMode = StickyDisplayCycleMode.Normal;
+    private readonly StickyDisplayCycleMode _startupDisplayCycleMode;
+    private bool _displayCycleRestoreApplied;
     private Rect _normalDisplayBounds;
     private BitmapSource? _thumbnailSnapshot;
+    private BitmapSource? _thumbnailHoverSnapshot;
+    private ThumbnailHoverPreviewWindow? _thumbnailHoverPreviewWindow;
+    private bool _thumbnailPreviewPinnedByClick;
     private bool _editPanelSplitAdjusted;
     private bool _isMediaHeightResizing;
     private NoteBlock? _mediaHeightResizeBlock;
@@ -315,6 +320,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
     public StickyNoteWindow(StickyNote note)
     {
         _note = note;
+        // Preserve the display mode exactly as it was loaded from notes.json. During WPF
+        // startup, LocationChanged/other layout events can call FlushToModel before the
+        // deferred display restoration runs. Without this snapshot, the loaded Thumbnail
+        // state can be overwritten with the field default (Normal).
+        _startupDisplayCycleMode = ParseDisplayCycleMode(note.DisplayCycleMode);
         _reminderTimer = new DispatcherTimer
         {
             Interval = TimeSpan.FromSeconds(15)
@@ -345,6 +355,13 @@ public sealed partial class StickyNoteWindow : WpfWindow
         Background = WpfBrushes.Transparent;
         AllowDrop = true;
         PreviewKeyDown += OnWindowPreviewKeyDown;
+        Deactivated += (_, _) =>
+        {
+            if (_thumbnailPreviewPinnedByClick)
+            {
+                HideThumbnailHoverPreview();
+            }
+        };
 
         _root = new Border
         {
@@ -647,7 +664,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
             IsHitTestVisible = true,
             ToolTip = UiText.T("右クリックでメディアメニュー", "Right-click for media menu")
         };
+        _thumbnailImage.PreviewMouseLeftButtonDown += OnThumbnailLeftButtonDown;
         _thumbnailImage.PreviewMouseRightButtonUp += OnThumbnailRightButtonUp;
+        _thumbnailImage.MouseEnter += OnThumbnailMouseEnter;
+        _thumbnailImage.MouseMove += OnThumbnailMouseMove;
+        _thumbnailImage.MouseLeave += OnThumbnailMouseLeave;
         Grid.SetRow(_thumbnailImage, 0);
         Grid.SetRowSpan(_thumbnailImage, 3);
         Panel.SetZIndex(_thumbnailImage, 1000);
@@ -715,8 +736,18 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 source.AddHook(HandleWindowResizeMessage);
             }
         };
+        Loaded += (_, _) =>
+        {
+            // The note is first constructed at its persisted normal bounds so the body can be
+            // rendered/captured correctly. Restore the persisted display-cycle mode only after
+            // WPF has completed the first layout pass.
+            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(EnsurePersistedDisplayCycleModeRestored));
+            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(EnsurePersistedDisplayCycleModeRestored));
+        };
+        ContentRendered += (_, _) => EnsurePersistedDisplayCycleModeRestored();
         Closing += (_, _) =>
         {
+            HideThumbnailHoverPreview();
             // 終了時は再描画を伴う StopInlinePreview() を呼ばず、
             // タイマーとWebView2だけを静かに止めて終了を優先する。
             StopStickyMediaPlayback(release: true);
@@ -1021,8 +1052,72 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
     public void SetDesktopMultiSelection(bool selected)
     {
+        if (_desktopMultiSelected == selected)
+        {
+            return;
+        }
+
         _desktopMultiSelected = selected;
-        UpdateVisualMode();
+        if (selected)
+        {
+            // Multi-selection and thumbnail preview are mutually exclusive.  Leaving a pinned
+            // preview alive while the note is selected can steal mouse input and makes a
+            // selected note look as though it is not participating in arrange operations.
+            HideThumbnailHoverPreview();
+        }
+
+        // Selection is only a border/effect decoration.  Do not call UpdateVisualMode() here:
+        // it rebuilds all cards/media and made repeated region selection progressively heavy.
+        ApplyDesktopSelectionDecoration();
+    }
+
+    public void ResetDesktopSelectionInteractionState(bool clearSelectionVisual)
+    {
+        _desktopSelectionClearPending = false;
+        _dragCandidate = false;
+        _dragMoved = false;
+        if (clearSelectionVisual)
+        {
+            SetDesktopMultiSelection(false);
+        }
+    }
+
+    private void ApplyDesktopSelectionDecoration()
+    {
+        if (_desktopMultiSelected)
+        {
+            _root.BorderThickness = new Thickness(3);
+            _root.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(245, 255, 156, 32));
+            _root.Effect = new DropShadowEffect
+            {
+                BlurRadius = 14,
+                ShadowDepth = 0,
+                Opacity = 0.55,
+                Color = WpfColor.FromRgb(255, 156, 32)
+            };
+            return;
+        }
+
+        // Restore only the visual properties overridden by the selection decoration.
+        // Keep the rest of the note tree untouched so images/video/text are not re-rendered.
+        var edit = true;
+        var fillMediaMode = HasFillMediaBlock();
+        var selectedForResize = edit || _isSelectedForResize;
+        _root.BorderThickness = fillMediaMode ? new Thickness(1) : selectedForResize ? new Thickness(2) : new Thickness(0);
+        _root.BorderBrush = edit
+            ? new SolidColorBrush(WpfColor.FromArgb(210, 92, 82, 255))
+            : selectedForResize
+                ? new SolidColorBrush(WpfColor.FromArgb(150, 92, 132, 255))
+                : WpfBrushes.Transparent;
+        _root.Effect = edit
+            ? new DropShadowEffect
+            {
+                BlurRadius = 14,
+                ShadowDepth = 4,
+                Opacity = 0.28,
+                Color = WpfColor.FromRgb(30, 26, 18)
+            }
+            : null;
     }
 
     public void FlashPaletteHighlight(int flashes = 3)
@@ -2670,6 +2765,21 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
+        // A plain click on an unselected sticky is also the escape gesture for an existing
+        // Ctrl/region multi-selection. Do this on Window.PreviewMouseDown because media/editor
+        // children can consume the later MouseUp/MouseDown events. Never clear when clicking an
+        // already-selected sticky: that click may be the start of a group drag.
+        if (e.ChangedButton == MouseButton.Left &&
+            (Keyboard.Modifiers & ModifierKeys.Control) != ModifierKeys.Control &&
+            !_desktopMultiSelected &&
+            (SelectedNotesCountProvider?.Invoke() ?? 0) > 0)
+        {
+            DesktopSelectionClearRequested?.Invoke(this, EventArgs.Empty);
+            _desktopSelectionClearPending = false;
+            _dragCandidate = false;
+            _dragMoved = false;
+        }
+
         // Handle desktop multi-selection on the earliest Window preview event. Child editors,
         // images and media surfaces may consume MouseLeftButtonDown, so the bubbling handler
         // cannot be relied on for Ctrl+click. This also prevents header DragMove from winning
@@ -2834,6 +2944,22 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return false;
         }
 
+        if (HasBrowserFrame())
+        {
+            // Browser notes behave like ordinary windows: title-bar double-click toggles
+            // maximized/restored state instead of entering the note display-size cycle.
+            if (_displayCycleMode != StickyDisplayCycleMode.Normal)
+            {
+                ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: true);
+            }
+            WindowState = WindowState == WindowState.Maximized ? WindowState.Normal : WindowState.Maximized;
+            _desktopSelectionClearPending = false;
+            _dragCandidate = false;
+            _dragMoved = false;
+            e.Handled = true;
+            return true;
+        }
+
         ToggleDisplayCycleMode();
         _desktopSelectionClearPending = false;
         _dragCandidate = false;
@@ -2848,47 +2974,149 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             case StickyDisplayCycleMode.Normal:
                 _normalDisplayBounds = new Rect(Left, Top, Width, Height);
-                _displayCycleMode = StickyDisplayCycleMode.DoubleSize;
-                ApplyTransientWindowBounds(_normalDisplayBounds.Left, _normalDisplayBounds.Top, _normalDisplayBounds.Width * 2.0, _normalDisplayBounds.Height * 2.0);
+                ApplyDisplayCycleMode(StickyDisplayCycleMode.DoubleSize, persist: true);
                 break;
 
             case StickyDisplayCycleMode.DoubleSize:
-                _thumbnailSnapshot = CaptureThumbnailBodySnapshot();
-                _displayCycleMode = StickyDisplayCycleMode.Thumbnail;
-                ResizeMode = WpfResizeMode.NoResize;
-                MinWidth = 96;
-                MinHeight = 96;
-                _resizeGrip.Visibility = WpfVisibility.Collapsed;
-                _leftResizeGrip.Visibility = WpfVisibility.Collapsed;
-                _titleHost.Visibility = WpfVisibility.Collapsed;
-                _alarmStatusLabel.Visibility = WpfVisibility.Collapsed;
-                _alarmButton.Visibility = WpfVisibility.Collapsed;
-                _hideButton.Visibility = WpfVisibility.Collapsed;
-                _deleteButton.Visibility = WpfVisibility.Collapsed;
-                _thumbnailImage.Source = _thumbnailSnapshot;
-                _thumbnailImage.Visibility = _thumbnailSnapshot is null ? WpfVisibility.Collapsed : WpfVisibility.Visible;
-                ApplyTransientWindowBounds(Left, Top, 128, 128);
-                UpdateTimestampLabel();
+                ApplyDisplayCycleMode(StickyDisplayCycleMode.Thumbnail, persist: true);
                 break;
 
             default:
-                _displayCycleMode = StickyDisplayCycleMode.Normal;
-                _thumbnailImage.Visibility = WpfVisibility.Collapsed;
-                _thumbnailImage.Source = null;
-                _thumbnailSnapshot = null;
-                MinWidth = 180;
-                MinHeight = 120;
-                ResizeMode = WpfResizeMode.CanResizeWithGrip;
-                _resizeGrip.Visibility = WpfVisibility.Visible;
-                _leftResizeGrip.Visibility = WpfVisibility.Visible;
-                _titleHost.Visibility = WpfVisibility.Visible;
-                _alarmStatusLabel.Visibility = WpfVisibility.Visible;
-                _alarmButton.Visibility = WpfVisibility.Visible;
-                _hideButton.Visibility = WpfVisibility.Visible;
-                _deleteButton.Visibility = WpfVisibility.Visible;
-                ApplyTransientWindowBounds(Left, Top, _normalDisplayBounds.Width, _normalDisplayBounds.Height);
-                UpdateTimestampLabel();
+                ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: true);
                 break;
+        }
+    }
+
+
+public void ToggleThumbnailDisplayFromPalette()
+{
+    if (HasBrowserFrame())
+    {
+        return;
+    }
+
+    if (_displayCycleMode == StickyDisplayCycleMode.Thumbnail)
+    {
+        ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: true);
+        return;
+    }
+
+    if (_displayCycleMode == StickyDisplayCycleMode.DoubleSize)
+    {
+        ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: false);
+    }
+    else
+    {
+        _normalDisplayBounds = new Rect(Left, Top, Width, Height);
+    }
+
+    ApplyDisplayCycleMode(StickyDisplayCycleMode.Thumbnail, persist: true);
+}
+
+    private void EnsurePersistedDisplayCycleModeRestored()
+    {
+        if (_displayCycleRestoreApplied)
+        {
+            return;
+        }
+
+        RestorePersistedDisplayCycleMode();
+        _displayCycleRestoreApplied = true;
+    }
+
+    private void RestorePersistedDisplayCycleMode()
+    {
+        var saved = HasBrowserFrame() ? StickyDisplayCycleMode.Normal : _startupDisplayCycleMode;
+        if (saved == StickyDisplayCycleMode.Normal)
+        {
+            _displayCycleMode = StickyDisplayCycleMode.Normal;
+            return;
+        }
+
+        // _normalDisplayBounds was initialized from the stored normal Width/Height in the
+        // constructor. Thumbnail capture must happen before shrinking the live window.
+        ApplyDisplayCycleMode(saved, persist: false);
+    }
+
+    private static StickyDisplayCycleMode ParseDisplayCycleMode(string? value)
+        => Enum.TryParse<StickyDisplayCycleMode>(value, ignoreCase: true, out var mode)
+            ? mode
+            : StickyDisplayCycleMode.Normal;
+
+    private void ApplyDisplayCycleMode(StickyDisplayCycleMode mode, bool persist)
+    {
+        if (mode == StickyDisplayCycleMode.Normal)
+        {
+            _displayCycleMode = StickyDisplayCycleMode.Normal;
+            _thumbnailImage.Visibility = WpfVisibility.Collapsed;
+            _thumbnailImage.Source = null;
+            _thumbnailSnapshot = null;
+            _thumbnailHoverSnapshot = null;
+            HideThumbnailHoverPreview();
+            MinWidth = 180;
+            MinHeight = 120;
+            ResizeMode = WpfResizeMode.CanResizeWithGrip;
+            _resizeGrip.Visibility = WpfVisibility.Visible;
+            _leftResizeGrip.Visibility = WpfVisibility.Visible;
+            _titleHost.Visibility = WpfVisibility.Visible;
+            _alarmStatusLabel.Visibility = WpfVisibility.Visible;
+            _alarmButton.Visibility = WpfVisibility.Visible;
+            _hideButton.Visibility = WpfVisibility.Visible;
+            _deleteButton.Visibility = WpfVisibility.Visible;
+            ApplyTransientWindowBounds(Left, Top, _normalDisplayBounds.Width, _normalDisplayBounds.Height);
+            RefreshDisplayCycleMediaLayout();
+            UpdateTimestampLabel();
+        }
+        else if (mode == StickyDisplayCycleMode.DoubleSize)
+        {
+            _displayCycleMode = StickyDisplayCycleMode.DoubleSize;
+            _thumbnailImage.Visibility = WpfVisibility.Collapsed;
+            _thumbnailImage.Source = null;
+            _thumbnailSnapshot = null;
+            _thumbnailHoverSnapshot = null;
+            HideThumbnailHoverPreview();
+            MinWidth = 180;
+            MinHeight = 120;
+            ResizeMode = WpfResizeMode.CanResizeWithGrip;
+            _resizeGrip.Visibility = WpfVisibility.Visible;
+            _leftResizeGrip.Visibility = WpfVisibility.Visible;
+            _titleHost.Visibility = WpfVisibility.Visible;
+            _alarmStatusLabel.Visibility = WpfVisibility.Visible;
+            _alarmButton.Visibility = WpfVisibility.Visible;
+            _hideButton.Visibility = WpfVisibility.Visible;
+            _deleteButton.Visibility = WpfVisibility.Visible;
+            ApplyTransientWindowBounds(_normalDisplayBounds.Left, _normalDisplayBounds.Top, _normalDisplayBounds.Width * 2.0, _normalDisplayBounds.Height * 2.0);
+            RefreshDisplayCycleMediaLayout();
+            UpdateTimestampLabel();
+        }
+        else
+        {
+            _thumbnailHoverSnapshot = CaptureBodyGridBitmapSource();
+            _thumbnailSnapshot = _thumbnailHoverSnapshot is null ? null : AutoCropThumbnailBitmap(_thumbnailHoverSnapshot) ?? _thumbnailHoverSnapshot;
+            _displayCycleMode = StickyDisplayCycleMode.Thumbnail;
+            ResizeMode = WpfResizeMode.NoResize;
+            MinWidth = 96;
+            MinHeight = 96;
+            _resizeGrip.Visibility = WpfVisibility.Collapsed;
+            _leftResizeGrip.Visibility = WpfVisibility.Collapsed;
+            _titleHost.Visibility = WpfVisibility.Collapsed;
+            _alarmStatusLabel.Visibility = WpfVisibility.Collapsed;
+            _alarmButton.Visibility = WpfVisibility.Collapsed;
+            _hideButton.Visibility = WpfVisibility.Collapsed;
+            _deleteButton.Visibility = WpfVisibility.Collapsed;
+            _thumbnailImage.Source = _thumbnailSnapshot;
+            _thumbnailImage.Visibility = _thumbnailSnapshot is null ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+            ApplyTransientWindowBounds(_normalDisplayBounds.Left, _normalDisplayBounds.Top, 128, 128);
+            UpdateTimestampLabel();
+        }
+
+        _note.DisplayCycleMode = _displayCycleMode.ToString();
+        if (persist)
+        {
+            _displayCycleRestoreApplied = true;
+            // Display-cycle changes are UI state, not note-content edits. Request a local save
+            // without touching UpdatedAt or starting cloud synchronization.
+            NoteChanged?.Invoke(this, EventArgs.Empty);
         }
     }
 
@@ -2900,37 +3128,344 @@ public sealed partial class StickyNoteWindow : WpfWindow
         Height = Math.Max(MinHeight, height);
     }
 
+    private void RefreshDisplayCycleMediaLayout()
+    {
+        if (!IsLoaded)
+        {
+            return;
+        }
+
+        UpdateLayout();
+        RenderCards();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (!IsLoaded) return;
+            UpdateLayout();
+            RenderCards();
+        }));
+    }
+
+
+    public BitmapSource? GetPaletteThumbnailContentSnapshot()
+    {
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail || _thumbnailHoverSnapshot is null)
+        {
+            return null;
+        }
+
+        return _thumbnailHoverSnapshot;
+    }
+
+    private void OnThumbnailLeftButtonDown(object sender, MouseButtonEventArgs e)
+    {
+        if (_desktopMultiSelected || (SelectedNotesCountProvider?.Invoke() ?? 0) > 0)
+        {
+            HideThumbnailHoverPreview();
+            return;
+        }
+
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail || _thumbnailHoverSnapshot is null)
+        {
+            return;
+        }
+
+        // A click is an explicit preview request. Keep that preview open even when the popup
+        // itself appears beneath the pointer and causes MouseLeave on the thumbnail image.
+        // This also makes the first click of a double-click reliably show the preview.
+        ShowThumbnailHoverPreview();
+        _thumbnailPreviewPinnedByClick = _thumbnailHoverPreviewWindow is not null;
+        PositionThumbnailHoverPreview();
+
+        // Do not mark the event handled: normal note selection/drag processing must still work.
+    }
+
+    private void OnThumbnailMouseEnter(object sender, MouseEventArgs e)
+    {
+        if (_desktopMultiSelected || (SelectedNotesCountProvider?.Invoke() ?? 0) > 0)
+        {
+            HideThumbnailHoverPreview();
+            return;
+        }
+
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail || _thumbnailHoverSnapshot is null)
+        {
+            return;
+        }
+
+        if (_thumbnailPreviewPinnedByClick && _thumbnailHoverPreviewWindow is not null)
+        {
+            PositionThumbnailHoverPreview();
+            return;
+        }
+
+        ShowThumbnailHoverPreview();
+        PositionThumbnailHoverPreview();
+    }
+
+    private void OnThumbnailMouseMove(object sender, MouseEventArgs e)
+    {
+        if (_desktopMultiSelected || (SelectedNotesCountProvider?.Invoke() ?? 0) > 0)
+        {
+            HideThumbnailHoverPreview();
+            return;
+        }
+
+        if (_thumbnailHoverPreviewWindow is null)
+        {
+            return;
+        }
+
+        PositionThumbnailHoverPreview();
+    }
+
+    private void OnThumbnailMouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!_thumbnailPreviewPinnedByClick)
+        {
+            HideThumbnailHoverPreview();
+        }
+    }
+
+    private void ShowThumbnailHoverPreview()
+    {
+        HideThumbnailHoverPreview();
+        if (_thumbnailHoverSnapshot is null)
+        {
+            return;
+        }
+
+        var settings = new SettingsStore().Load();
+        if (!settings.ThumbnailHoverPreviewEnabled)
+        {
+            return;
+        }
+
+        var scale = Math.Clamp(settings.ThumbnailHoverScale, 0.25, 4.0);
+        Brush noteBackground = new SolidColorBrush(Color.FromRgb(255, 252, 224));
+        try
+        {
+            if (ColorConverter.ConvertFromString(_note.Color) is Color noteColor)
+            {
+                noteBackground = new SolidColorBrush(noteColor);
+            }
+        }
+        catch
+        {
+            // Keep the light fallback background when an old/invalid color value is loaded.
+        }
+
+        _thumbnailHoverPreviewWindow = new ThumbnailHoverPreviewWindow(_thumbnailHoverSnapshot, scale, noteBackground);
+        _thumbnailHoverPreviewWindow.Show();
+    }
+
+    private void PositionThumbnailHoverPreview()
+    {
+        var preview = _thumbnailHoverPreviewWindow;
+        if (preview is null)
+        {
+            return;
+        }
+
+        var cursor = WinFormsCursor.Position;
+        var cursorDip = PointFromScreen(new Point(cursor.X, cursor.Y));
+        var screenX = Left + cursorDip.X;
+        var screenY = Top + cursorDip.Y;
+
+        var screen = System.Windows.Forms.Screen.FromPoint(cursor);
+        var wa = screen.WorkingArea;
+        var waTopLeftDip = PointFromScreen(new Point(wa.Left, wa.Top));
+        var waBottomRightDip = PointFromScreen(new Point(wa.Right, wa.Bottom));
+        var workLeft = Left + waTopLeftDip.X;
+        var workTop = Top + waTopLeftDip.Y;
+        var workRight = Left + waBottomRightDip.X;
+        var workBottom = Top + waBottomRightDip.Y;
+
+        const double offset = 18.0;
+        var left = screenX + offset;
+        var top = screenY + offset;
+        if (left + preview.Width > workRight)
+        {
+            left = screenX - preview.Width - offset;
+        }
+        if (top + preview.Height > workBottom)
+        {
+            top = screenY - preview.Height - offset;
+        }
+
+        preview.Left = Math.Max(workLeft, Math.Min(left, workRight - preview.Width));
+        preview.Top = Math.Max(workTop, Math.Min(top, workBottom - preview.Height));
+    }
+
+    private void HideThumbnailHoverPreview()
+    {
+        _thumbnailPreviewPinnedByClick = false;
+        if (_thumbnailHoverPreviewWindow is null)
+        {
+            return;
+        }
+
+        try { _thumbnailHoverPreviewWindow.Close(); } catch { }
+        _thumbnailHoverPreviewWindow = null;
+    }
+
     private BitmapSource? CaptureThumbnailBodySnapshot()
     {
-        var source = CaptureNoteNormalViewBitmapSource();
+        var source = CaptureBodyGridBitmapSource();
         if (source is null || source.PixelWidth <= 0 || source.PixelHeight <= 0)
         {
-            return CaptureThumbnailBodyVisualFallback();
+            return null;
+        }
+
+        return AutoCropThumbnailBitmap(source) ?? source;
+    }
+
+    private BitmapSource? CaptureMediaFocusedThumbnailSnapshot()
+    {
+        var block = GetCurrentCarouselMediaBlock();
+        if (block is null)
+        {
+            return null;
+        }
+
+        var visual = CreateMediaFocusedThumbnailVisual(block);
+        if (visual is null)
+        {
+            return null;
         }
 
         try
         {
-            var logicalHeight = ActualHeight > 0 ? ActualHeight : Height;
-            var titleBottom = _timestampGrid.TranslatePoint(new Point(0, _timestampGrid.ActualHeight), this).Y;
-            var scaleY = logicalHeight > 0 ? source.PixelHeight / logicalHeight : 1.0;
-            var topPixels = Math.Clamp((int)Math.Round(titleBottom * scaleY), 0, Math.Max(0, source.PixelHeight - 1));
-            var cropHeight = source.PixelHeight - topPixels;
-            if (cropHeight <= 1)
-            {
-                return source;
-            }
+            visual.Measure(new Size(128, 128));
+            visual.Arrange(new Rect(0, 0, 128, 128));
+            visual.UpdateLayout();
 
-            var cropped = new CroppedBitmap(source, new Int32Rect(0, topPixels, source.PixelWidth, cropHeight));
-            cropped.Freeze();
-            return cropped;
+            var bitmap = new RenderTargetBitmap(128, 128, 96, 96, PixelFormats.Pbgra32);
+            bitmap.Render(visual);
+            bitmap.Freeze();
+            return bitmap;
         }
         catch
         {
-            return source;
+            return null;
         }
     }
 
-    private BitmapSource? CaptureThumbnailBodyVisualFallback()
+    private FrameworkElement? CreateMediaFocusedThumbnailVisual(NoteBlock block)
+    {
+        var mediaVisual = CreateStandaloneThumbnailMediaVisual(block);
+        if (mediaVisual is null)
+        {
+            return null;
+        }
+
+        var root = new Grid
+        {
+            Width = 128,
+            Height = 128,
+            Background = MakeBrush(_note.Color, 255),
+            ClipToBounds = true,
+            SnapsToDevicePixels = true
+        };
+
+        root.Children.Add(mediaVisual);
+        root.Children.Add(new Border
+        {
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(210, 255, 255, 255)),
+            BorderThickness = new Thickness(1),
+            CornerRadius = new CornerRadius(4),
+            Background = WpfBrushes.Transparent
+        });
+
+        return root;
+    }
+
+    private FrameworkElement? CreateStandaloneThumbnailMediaVisual(NoteBlock block)
+    {
+        if (block.Type == NoteBlockType.Image && File.Exists(block.Source))
+        {
+            var imageSource = LoadBitmapSource(block.Source, 256);
+            if (imageSource is not null)
+            {
+                return CreateThumbnailImageElement(imageSource);
+            }
+        }
+
+        if (block.Type == NoteBlockType.Video)
+        {
+            var thumb = TryCreateShellThumbnailImage(block.Source, width: 256, height: 256);
+            if (thumb is FrameworkElement element)
+            {
+                PrepareThumbnailFrameworkElement(element);
+                return element;
+            }
+        }
+
+        if (block.Type == NoteBlockType.Audio)
+        {
+            if (TryCreateAudioArtworkImage(block.Source) is FrameworkElement art)
+            {
+                PrepareThumbnailFrameworkElement(art);
+                return art;
+            }
+        }
+
+        if (block.Type == NoteBlockType.Url && !string.IsNullOrWhiteSpace(block.BrowserThumbnailPath) && File.Exists(block.BrowserThumbnailPath))
+        {
+            var imageSource = LoadBitmapSource(block.BrowserThumbnailPath, 256);
+            if (imageSource is not null)
+            {
+                return CreateThumbnailImageElement(imageSource);
+            }
+        }
+
+        return null;
+    }
+
+    private static FrameworkElement CreateThumbnailImageElement(ImageSource source)
+    {
+        return new WpfImage
+        {
+            Source = source,
+            Stretch = Stretch.UniformToFill,
+            HorizontalAlignment = WpfHorizontalAlignment.Stretch,
+            VerticalAlignment = WpfVerticalAlignment.Stretch,
+            ClipToBounds = true
+        };
+    }
+
+    private static void PrepareThumbnailFrameworkElement(FrameworkElement element)
+    {
+        element.Width = 128;
+        element.Height = 128;
+        element.HorizontalAlignment = WpfHorizontalAlignment.Stretch;
+        element.VerticalAlignment = WpfVerticalAlignment.Stretch;
+        if (element is WpfImage image)
+        {
+            image.Stretch = Stretch.UniformToFill;
+            image.ClipToBounds = true;
+        }
+    }
+
+    private static BitmapSource? LoadBitmapSource(string path, int decodePixelWidth)
+    {
+        try
+        {
+            var bi = new BitmapImage();
+            bi.BeginInit();
+            bi.CacheOption = BitmapCacheOption.OnLoad;
+            bi.UriSource = new Uri(path, UriKind.Absolute);
+            bi.DecodePixelWidth = decodePixelWidth;
+            bi.EndInit();
+            bi.Freeze();
+            return bi;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private BitmapSource? CaptureBodyGridBitmapSource()
     {
         try
         {
@@ -2949,6 +3484,114 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             return null;
         }
+    }
+
+    private static BitmapSource? AutoCropThumbnailBitmap(BitmapSource source)
+    {
+        try
+        {
+            var formatted = source.Format == PixelFormats.Bgra32
+                ? source
+                : new FormatConvertedBitmap(source, PixelFormats.Bgra32, null, 0);
+            if (formatted.CanFreeze && !formatted.IsFrozen)
+            {
+                formatted.Freeze();
+            }
+
+            var width = formatted.PixelWidth;
+            var height = formatted.PixelHeight;
+            if (width <= 8 || height <= 8)
+            {
+                return formatted;
+            }
+
+            var stride = width * 4;
+            var pixels = new byte[stride * height];
+            formatted.CopyPixels(pixels, stride, 0);
+
+            static (double r, double g, double b) sample(byte[] data, int stride, int x, int y)
+            {
+                var idx = y * stride + x * 4;
+                return (data[idx + 2], data[idx + 1], data[idx]);
+            }
+
+            var corners = new[]
+            {
+                sample(pixels, stride, 0, 0),
+                sample(pixels, stride, Math.Max(0, width - 1), 0),
+                sample(pixels, stride, 0, Math.Max(0, height - 1)),
+                sample(pixels, stride, Math.Max(0, width - 1), Math.Max(0, height - 1))
+            };
+            var bgR = corners.Average(c => c.r);
+            var bgG = corners.Average(c => c.g);
+            var bgB = corners.Average(c => c.b);
+            const double threshold = 26.0;
+
+            var minX = width;
+            var minY = height;
+            var maxX = -1;
+            var maxY = -1;
+
+            for (var y = 0; y < height; y++)
+            {
+                for (var x = 0; x < width; x++)
+                {
+                    var idx = y * stride + x * 4;
+                    var b = pixels[idx];
+                    var g = pixels[idx + 1];
+                    var r = pixels[idx + 2];
+                    var a = pixels[idx + 3];
+                    if (a < 24)
+                    {
+                        continue;
+                    }
+
+                    var diff = Math.Abs(r - bgR) + Math.Abs(g - bgG) + Math.Abs(b - bgB);
+                    if (diff < threshold)
+                    {
+                        continue;
+                    }
+
+                    if (x < minX) minX = x;
+                    if (y < minY) minY = y;
+                    if (x > maxX) maxX = x;
+                    if (y > maxY) maxY = y;
+                }
+            }
+
+            if (maxX < minX || maxY < minY)
+            {
+                return formatted;
+            }
+
+            var paddingX = Math.Max(6, width / 40);
+            var paddingY = Math.Max(6, height / 40);
+            minX = Math.Max(0, minX - paddingX);
+            minY = Math.Max(0, minY - paddingY);
+            maxX = Math.Min(width - 1, maxX + paddingX);
+            maxY = Math.Min(height - 1, maxY + paddingY);
+
+            var cropWidth = Math.Max(1, maxX - minX + 1);
+            var cropHeight = Math.Max(1, maxY - minY + 1);
+
+            if (cropWidth >= width - 2 && cropHeight >= height - 2)
+            {
+                return formatted;
+            }
+
+            var cropped = new CroppedBitmap(formatted, new Int32Rect(minX, minY, cropWidth, cropHeight));
+            cropped.Freeze();
+            return cropped;
+        }
+        catch
+        {
+            return source;
+        }
+    }
+
+    private BitmapSource? CaptureThumbnailBodyVisualFallback()
+    {
+        return CaptureBodyGridBitmapSource();
     }
 
     private bool TryBeginHeaderDrag(MouseButtonEventArgs e)
@@ -3237,22 +3880,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return;
         }
 
-        _displayCycleMode = StickyDisplayCycleMode.Normal;
-        _thumbnailImage.Visibility = WpfVisibility.Collapsed;
-        _thumbnailImage.Source = null;
-        _thumbnailSnapshot = null;
-        MinWidth = 180;
-        MinHeight = 120;
-        ResizeMode = WpfResizeMode.CanResizeWithGrip;
-        _resizeGrip.Visibility = WpfVisibility.Visible;
-        _leftResizeGrip.Visibility = WpfVisibility.Visible;
-        _titleHost.Visibility = WpfVisibility.Visible;
-        _alarmStatusLabel.Visibility = WpfVisibility.Visible;
-        _alarmButton.Visibility = WpfVisibility.Visible;
-        _hideButton.Visibility = WpfVisibility.Visible;
-        _deleteButton.Visibility = WpfVisibility.Visible;
-        ApplyTransientWindowBounds(Left, Top, _normalDisplayBounds.Width, _normalDisplayBounds.Height);
-        UpdateTimestampLabel();
+        ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: true);
     }
 
     private void RefreshContextMenu()
@@ -3370,9 +3998,11 @@ public sealed partial class StickyNoteWindow : WpfWindow
         var fontMenu = new WinFormsToolStripMenuItem(UiText.T("付箋のフォント", "Note font"));
         BuildWinFormsFontMenu(fontMenu);
         menu.Items.Add(fontMenu);
+        menu.Items.Add(new WinFormsToolStripSeparator());
 
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("図形追加", "Add shape layer"), AddShapeLayer));
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("イメージ追加", "Add image"), AddOverlayImage));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("ブラウザ枠を追加", "Add browser frame"), AddBrowserFrame));
 
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(CreateWinFormsMenuItem("この付箋を削除", () => NoteDeleteRequested?.Invoke(this, EventArgs.Empty)));
@@ -5317,6 +5947,17 @@ public sealed partial class StickyNoteWindow : WpfWindow
         fontMenu.Items.Add(colorMenu);
 
         menu.Items.Add(fontMenu);
+        menu.Items.Add(new WpfSeparator());
+
+        var addShape = new WpfMenuItem { Header = UiText.T("図形追加", "Add shape layer") };
+        addShape.Click += (_, _) => AddShapeLayer();
+        menu.Items.Add(addShape);
+        var addImage = new WpfMenuItem { Header = UiText.T("イメージ追加", "Add image") };
+        addImage.Click += (_, _) => AddOverlayImage();
+        menu.Items.Add(addImage);
+        var addBrowser = new WpfMenuItem { Header = UiText.T("ブラウザ枠を追加", "Add browser frame") };
+        addBrowser.Click += (_, _) => AddBrowserFrame();
+        menu.Items.Add(addBrowser);
 
         menu.Items.Add(new WpfSeparator());
 
@@ -6175,15 +6816,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         if (_desktopMultiSelected)
         {
-            _root.BorderThickness = new Thickness(3);
-            _root.BorderBrush = new SolidColorBrush(WpfColor.FromArgb(245, 255, 156, 32));
-            _root.Effect = new DropShadowEffect
-            {
-                BlurRadius = 14,
-                ShadowDepth = 0,
-                Opacity = 0.55,
-                Color = WpfColor.FromRgb(255, 156, 32)
-            };
+            ApplyDesktopSelectionDecoration();
         }
 
         _cardsPanel.Margin = fillMediaMode
@@ -6631,6 +7264,37 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             RestoreStableWindowSize(stableSize);
         }
+    }
+
+    private bool HasBrowserFrame()
+        => _note.Blocks.Any(x => x.Type == NoteBlockType.Url);
+
+    private void AddBrowserFrame()
+    {
+        if (_displayCycleMode != StickyDisplayCycleMode.Normal)
+        {
+            ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: false);
+        }
+
+        const string initialUrl = "https://www.google.com/";
+        var block = new NoteBlock
+        {
+            Type = NoteBlockType.Url,
+            Source = initialUrl,
+            OriginalSource = initialUrl,
+            Title = initialUrl,
+            BrowserInlineMode = true,
+            BrowserThumbnailMode = false
+        };
+        _note.Blocks.Add(block);
+        _inlinePreviewBlockId = block.Id;
+        RenderCards();
+        MarkChanged();
+        Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(() =>
+        {
+            if (!IsLoaded) return;
+            RenderCards();
+        }));
     }
 
     private bool AddTextOrPathFromClipboardLikeData(string text)
@@ -7398,6 +8062,18 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return path;
     }
 
+    private double GetDisplayCycleMediaScale()
+        => _displayCycleMode == StickyDisplayCycleMode.DoubleSize ? 2.0 : 1.0;
+
+    private double GetAvailableMediaHeight()
+    {
+        var noteHeight = ActualHeight > 0 ? ActualHeight : _normalDisplayBounds.Height * GetDisplayCycleMediaScale();
+        var titleHeight = EstimateTitleHeight();
+        var textHeight = EstimateTextHeight();
+        var reserved = _note.IsEditMode ? 150.0 : 92.0;
+        return Math.Max(120, noteHeight - titleHeight - textHeight - reserved);
+    }
+
     private double GetMediaPreviewWidth()
     {
         var available = ActualWidth > 0 ? ActualWidth - 72 : _note.Width - 72;
@@ -7428,7 +8104,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
 
         return block.MediaWidth > 0
-            ? Math.Clamp(block.MediaWidth, 120, max)
+            ? Math.Clamp(block.MediaWidth * GetDisplayCycleMediaScale(), 120, max)
             : GetMediaPreviewWidth();
     }
 
@@ -7451,7 +8127,9 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return GetBlockMediaHeight(block, defaultHeight);
         }
 
-        var explicitHeight = block.MediaHeight > 0 ? block.MediaHeight : defaultHeight;
+        var explicitHeight = block.MediaHeight > 0
+            ? block.MediaHeight * GetDisplayCycleMediaScale()
+            : defaultHeight;
         var stretchHeight = explicitHeight;
 
         // 複数メディア束は、外側ScrollViewerではなく実際の表示行に収まる高さへ合わせる。
@@ -7500,9 +8178,45 @@ public sealed partial class StickyNoteWindow : WpfWindow
             return Math.Max(160, available);
         }
 
-        return block.MediaHeight > 0
-            ? Math.Clamp(block.MediaHeight, 70, 1200)
-            : defaultHeight;
+        var scale = GetDisplayCycleMediaScale();
+        if (block.MediaHeight > 0)
+        {
+            return Math.Clamp(block.MediaHeight * scale, 70, 1200);
+        }
+
+        var effectiveDefault = defaultHeight * scale;
+        if (_displayCycleMode == StickyDisplayCycleMode.DoubleSize && block.Type == NoteBlockType.Image)
+        {
+            var native = TryGetBitmapPixelSize(block.Source);
+            if (native is Size nativeSize && nativeSize.Height > effectiveDefault)
+            {
+                effectiveDefault = Math.Min(nativeSize.Height, GetAvailableMediaHeight());
+            }
+        }
+
+        return Math.Clamp(effectiveDefault, 70, 1200);
+    }
+
+    private static Size? TryGetBitmapPixelSize(string path)
+    {
+        if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            var decoder = BitmapDecoder.Create(stream, BitmapCreateOptions.DelayCreation, BitmapCacheOption.None);
+            var frame = decoder.Frames.FirstOrDefault();
+            return frame is null || frame.PixelWidth <= 0 || frame.PixelHeight <= 0
+                ? null
+                : new Size(frame.PixelWidth, frame.PixelHeight);
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     private void SetMediaPreset(NoteBlock block, double widthRatio, double heightRatio)
@@ -7792,7 +8506,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         var root = new Grid();
 
-        var defaultHeight = GetCarouselDefaultMediaHeight(block, isActive);
+        var defaultHeight = GetCarouselDefaultMediaHeight(block, isActive) * GetDisplayCycleMediaScale();
         var frameWidth = GetCarouselMediaFrameWidth(block);
         var frameHeight = GetCarouselMediaFrameHeight(block, defaultHeight);
         var thumbnailStripWidth = compactFill ? 82.0 : 104.0;
@@ -11287,6 +12001,64 @@ public sealed partial class StickyNoteWindow : WpfWindow
         return new SolidColorBrush(WpfColor.FromArgb(alphaOverride ?? (byte)255, 255, 243, 163));
     }
 
+    /// <summary>
+    /// Applies layout changes made by desktop/palette multi-selection without changing
+    /// the current display-cycle mode.  Width/height are the normal-mode bounds;
+    /// Thumbnail and DoubleSize remain transient visual states.
+    /// </summary>
+    public void ApplyArrangedNormalBounds(double left, double top, double width, double height)
+    {
+        width = Math.Max(180.0, width);
+        height = Math.Max(120.0, height);
+        _normalDisplayBounds = new Rect(left, top, width, height);
+
+        _note.Left = left;
+        _note.Top = top;
+        _note.Width = width;
+        _note.Height = height;
+        _note.DisplayCycleMode = _displayCycleMode.ToString();
+
+        switch (_displayCycleMode)
+        {
+            case StickyDisplayCycleMode.DoubleSize:
+                ApplyTransientWindowBounds(left, top, width * 2.0, height * 2.0);
+                break;
+
+            case StickyDisplayCycleMode.Thumbnail:
+                ApplyTransientWindowBounds(left, top, 128.0, 128.0);
+                break;
+
+            default:
+                ApplyTransientWindowBounds(left, top, width, height);
+                break;
+        }
+    }
+
+    public Rect GetCurrentDesktopDisplayBounds()
+    {
+        var width = ActualWidth > 1.0 ? ActualWidth : Width;
+        var height = ActualHeight > 1.0 ? ActualHeight : Height;
+        return new Rect(Left, Top, Math.Max(1.0, width), Math.Max(1.0, height));
+    }
+
+    public void SyncPaletteVisualStateToModel()
+    {
+        if (_displayCycleMode == StickyDisplayCycleMode.Normal && WindowState == WindowState.Normal)
+        {
+            _normalDisplayBounds = new Rect(Left, Top, Width, Height);
+        }
+        else
+        {
+            _normalDisplayBounds = new Rect(Left, Top, _normalDisplayBounds.Width, _normalDisplayBounds.Height);
+        }
+
+        _note.Left = _normalDisplayBounds.Left;
+        _note.Top = _normalDisplayBounds.Top;
+        _note.Width = _normalDisplayBounds.Width;
+        _note.Height = _normalDisplayBounds.Height;
+        _note.DisplayCycleMode = _displayCycleMode.ToString();
+    }
+
     public void FlushToModel()
     {
         if (_note.IsEditMode && (_editPanelSplitAdjusted || HasSavedEditPanelSplit()))
@@ -11298,7 +12070,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         _note.TitleText = unifiedParts.Title;
         _note.Text = unifiedParts.Body;
         _note.FormattedTextXamlPackage = _editor.SaveFormatting();
-        if (_displayCycleMode == StickyDisplayCycleMode.Normal)
+        if (_displayCycleMode == StickyDisplayCycleMode.Normal && WindowState == WindowState.Normal)
         {
             _normalDisplayBounds = new Rect(Left, Top, Width, Height);
         }
@@ -11312,6 +12084,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
         _note.Top = _normalDisplayBounds.Top;
         _note.Width = _normalDisplayBounds.Width;
         _note.Height = _normalDisplayBounds.Height;
+        // Before the first deferred restore completes, preserve the mode that came from
+        // notes.json. Startup layout/location events are allowed to persist geometry, but they
+        // must never downgrade a persisted Thumbnail/DoubleSize state to Normal.
+        _note.DisplayCycleMode = !_displayCycleRestoreApplied && _startupDisplayCycleMode != StickyDisplayCycleMode.Normal
+            ? _startupDisplayCycleMode.ToString()
+            : _displayCycleMode.ToString();
         _note.Topmost = Topmost;
         _note.UpdatedAt = DateTime.Now;
     }

@@ -149,7 +149,9 @@ public static class CloudTransferSizeCalculator
             MissingMedia = missing,
             OverlayItems = cloudOverlays,
             ApplicationVersion = GetApplicationVersion(),
-            SourceClient = "Windows"
+            SourceClient = "Windows",
+            SourceDeviceName = note.SourceDeviceName ?? string.Empty,
+            TargetDeviceName = note.TargetDeviceName ?? string.Empty
         };
         var noteJson = JsonSerializer.SerializeToUtf8Bytes(doc, JsonOptions);
         var manifestIds = settings.CloudTransferredNoteIds
