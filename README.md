@@ -3,7 +3,7 @@
 [English README](README_EN.md)
 
 <p align="center">
-  <img src="Assets/MvStickyLogo.png" alt="MvSticky" width="520">
+  <img src="docs/Title01.png" alt="MvSticky desktop notes overview" width="100%">
 </p>
 
 **MvSticky** は、テキストだけでなく画像・動画・音声・URLをデスクトップへ貼り付けて扱える、Windows向けメディア付箋アプリです。複数モニター向けの付箋マップ、サムネイル表示、複数選択・矩形選択、Google Drive / PWA連携にも対応しています。

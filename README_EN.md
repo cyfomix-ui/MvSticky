@@ -3,7 +3,7 @@
 [日本語 README](README.md)
 
 <p align="center">
-  <img src="Assets/MvStickyLogo.png" alt="MvSticky" width="520">
+  <img src="docs/Title01.png" alt="MvSticky desktop notes overview" width="100%">
 </p>
 
 **MvSticky** is a Windows media-sticky-note application for placing text, images, video, audio and URLs directly on the desktop. It also includes a multi-monitor Note Map, thumbnail mode, multi/region selection, and Google Drive / PWA exchange features.
