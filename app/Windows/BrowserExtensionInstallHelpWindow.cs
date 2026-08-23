@@ -38,6 +38,7 @@ public sealed class BrowserExtensionInstallHelpWindow : Window
 
         _webView = new WebView2();
         Content = _webView;
+        UiText.ApplyToWindow(this);
         Loaded += async (_, _) => await InitializeAsync();
     }
 

@@ -37,6 +37,7 @@ public sealed class BrowserExtensionPageWindow : Window
         Grid.SetRow(_browser, 1);
         root.Children.Add(_browser);
         Content = root;
+        UiText.ApplyToWindow(this);
 
         Loaded += async (_, _) =>
         {

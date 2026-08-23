@@ -63,6 +63,7 @@ public sealed class DocumentPageGalleryWindow : Window
         _root.Children.Add(_scroll);
 
         Content = _root;
+        UiText.ApplyToWindow(this);
         Loaded += async (_, _) => await LoadDocumentAsync();
     }
 

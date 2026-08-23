@@ -15,6 +15,57 @@ public static class HelpDocumentService
 {
     private const string HelpDirectoryName = "Help";
 
+    public static string PackagedHelpDirectory => Path.Combine(AppContext.BaseDirectory, HelpDirectoryName);
+
+    public static int InstallFromFolder(string sourceDirectory)
+    {
+        if (string.IsNullOrWhiteSpace(sourceDirectory) || !Directory.Exists(sourceDirectory))
+        {
+            throw new DirectoryNotFoundException(sourceDirectory);
+        }
+
+        var sourceFullPath = Path.GetFullPath(sourceDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        var destinationFullPath = Path.GetFullPath(PackagedHelpDirectory)
+            .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
+        if (string.Equals(sourceFullPath, destinationFullPath, StringComparison.OrdinalIgnoreCase))
+        {
+            throw new InvalidOperationException(UiText.T(
+                "選択フォルダは現在のHelpフォルダと同じです。",
+                "The selected folder is the current Help folder."));
+        }
+
+        Directory.CreateDirectory(destinationFullPath);
+        var copied = 0;
+        foreach (var sourceFile in Directory.EnumerateFiles(sourceFullPath, "*", SearchOption.AllDirectories))
+        {
+            var relative = Path.GetRelativePath(sourceFullPath, sourceFile);
+            if (relative.StartsWith("..", StringComparison.Ordinal))
+            {
+                continue;
+            }
+
+            var destinationFile = Path.Combine(destinationFullPath, relative);
+            var destinationDirectory = Path.GetDirectoryName(destinationFile);
+            if (!string.IsNullOrWhiteSpace(destinationDirectory))
+            {
+                Directory.CreateDirectory(destinationDirectory);
+            }
+
+            File.Copy(sourceFile, destinationFile, overwrite: true);
+            copied++;
+        }
+
+        if (copied == 0)
+        {
+            throw new InvalidOperationException(UiText.T(
+                "選択フォルダにコピーできるHelpファイルがありません。",
+                "The selected folder does not contain any Help files to copy."));
+        }
+
+        return copied;
+    }
+
     public static void Open(HelpDocumentTopic topic)
     {
         var path = ResolveHelpFile(topic);

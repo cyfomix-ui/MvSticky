@@ -98,6 +98,7 @@ public sealed class NewMobileNotesWindow : Window
         _tabs.ItemContainerStyle = CreateTabItemStyle();
         root.Children.Add(_tabs);
         Content = root;
+        UiText.ApplyToWindow(this);
         Loaded += async (_, _) => await ReloadAsync();
     }
 

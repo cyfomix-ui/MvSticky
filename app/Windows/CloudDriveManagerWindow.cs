@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Collections.ObjectModel;
 using System.Diagnostics;
@@ -370,6 +370,7 @@ public sealed class CloudDriveManagerWindow : Window
         root.Children.Add(bottom);
 
         Content = root;
+        UiText.ApplyToWindow(this);
         ApplyFontScale();
         Loaded += async (_, _) =>
         {

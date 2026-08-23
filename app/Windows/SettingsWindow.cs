@@ -84,12 +84,65 @@ public sealed class SettingsWindow : Window
         buttons.Children.Add(save); buttons.Children.Add(cancel);
         DockPanel.SetDock(buttons, Dock.Bottom); root.Children.Add(buttons);
 
-        var tabs = new TabControl { Background = WindowBackground, Foreground = MainForeground, BorderBrush = PanelBorder };
+        var tabs = new TabControl
+        {
+            Background = WindowBackground,
+            Foreground = MainForeground,
+            BorderBrush = PanelBorder,
+            BorderThickness = new Thickness(1),
+            ItemContainerStyle = CreateSettingsTabItemStyle()
+        };
         tabs.Items.Add(new TabItem { Header = UiText.T("一般", "General"), Content = BuildGeneralTab() });
         tabs.Items.Add(new TabItem { Header = "Cloud", Content = BuildCloudTab() });
         root.Children.Add(tabs);
         Content = root;
         UiText.ApplyToWindow(this);
+    }
+
+
+    private static Style CreateSettingsTabItemStyle()
+    {
+        var normalText = new SolidColorBrush(Color.FromRgb(137, 195, 255));
+        var normalBorder = new SolidColorBrush(Color.FromRgb(88, 132, 184));
+        var selectedBackground = new SolidColorBrush(Color.FromRgb(48, 67, 96));
+        var selectedBorder = new SolidColorBrush(Color.FromRgb(116, 184, 255));
+
+        var style = new Style(typeof(TabItem));
+        style.Setters.Add(new Setter(Control.ForegroundProperty, normalText));
+        style.Setters.Add(new Setter(Control.BackgroundProperty, Brushes.Transparent));
+        style.Setters.Add(new Setter(Control.BorderBrushProperty, normalBorder));
+        style.Setters.Add(new Setter(Control.BorderThicknessProperty, new Thickness(1)));
+        style.Setters.Add(new Setter(Control.PaddingProperty, new Thickness(14, 7, 14, 7)));
+        style.Setters.Add(new Setter(FrameworkElement.MarginProperty, new Thickness(0, 0, 4, 0)));
+
+        var border = new FrameworkElementFactory(typeof(System.Windows.Controls.Border));
+        border.SetBinding(System.Windows.Controls.Border.BackgroundProperty, new System.Windows.Data.Binding("Background") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(System.Windows.Controls.Border.BorderBrushProperty, new System.Windows.Data.Binding("BorderBrush") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(System.Windows.Controls.Border.BorderThicknessProperty, new System.Windows.Data.Binding("BorderThickness") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetValue(System.Windows.Controls.Border.CornerRadiusProperty, new CornerRadius(4, 4, 0, 0));
+        border.SetValue(System.Windows.Controls.Border.PaddingProperty, new Thickness(1));
+
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(ContentPresenter.ContentSourceProperty, "Header");
+        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        presenter.SetBinding(FrameworkElement.MarginProperty, new System.Windows.Data.Binding("Padding") { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.AppendChild(presenter);
+
+        var template = new ControlTemplate(typeof(TabItem)) { VisualTree = border };
+        var selected = new Trigger { Property = TabItem.IsSelectedProperty, Value = true };
+        selected.Setters.Add(new Setter(Control.BackgroundProperty, selectedBackground));
+        selected.Setters.Add(new Setter(Control.BorderBrushProperty, selectedBorder));
+        selected.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
+        selected.Setters.Add(new Setter(Control.FontWeightProperty, FontWeights.SemiBold));
+        template.Triggers.Add(selected);
+
+        var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hover.Setters.Add(new Setter(Control.BorderBrushProperty, selectedBorder));
+        template.Triggers.Add(hover);
+
+        style.Setters.Add(new Setter(Control.TemplateProperty, template));
+        return style;
     }
 
     private UIElement BuildGeneralTab()

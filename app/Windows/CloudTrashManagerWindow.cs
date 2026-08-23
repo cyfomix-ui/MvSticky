@@ -108,6 +108,7 @@ public sealed class CloudTrashManagerWindow : Window
         root.Children.Add(bottom);
 
         Content = root;
+        UiText.ApplyToWindow(this);
         Loaded += async (_, _) => await ReloadAsync();
     }
 

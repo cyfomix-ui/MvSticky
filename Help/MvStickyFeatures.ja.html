@@ -1,32 +1,7 @@
-<!doctype html>
-<html lang="ja">
-<head>
-  <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width,initial-scale=1">
-  <title>MvStickyでできること</title>
-  <style>
-    :root{color-scheme:dark;--bg:#101218;--panel:#181b24;--line:#3a4052;--fg:#f5f7fb;--muted:#b7bfd4;--accent:#8ee6c3;--accent2:#ffd86b;--blue:#9fd5ff;}
-    body{margin:0;background:radial-gradient(circle at top left,#21362f 0,#101218 35%,#0c0e14 100%);color:var(--fg);font-family:'Segoe UI','Yu Gothic UI',Meiryo,sans-serif;line-height:1.75;}
-    main{max-width:1100px;margin:0 auto;padding:32px 24px 56px;}
-    h1{font-size:34px;margin:0 0 8px;color:var(--accent);} h2{margin-top:28px;color:var(--accent2);font-size:22px;}
-    .lead{color:var(--muted);font-size:17px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px;margin-top:22px}.card{background:rgba(24,27,36,.92);border:1px solid var(--line);border-radius:16px;padding:18px;box-shadow:0 12px 32px rgba(0,0,0,.25)}
-    .card h3{margin:0 0 8px;color:var(--blue);font-size:18px}.card p{margin:0;color:#dce3f4}ul{padding-left:1.35em}.note{background:#12251f;border:1px solid #2b715c;border-radius:14px;padding:16px;margin-top:20px;color:#d9fff1}code{background:#0b0d12;border:1px solid #303545;border-radius:6px;padding:2px 6px}
-  </style>
-</head>
-<body><main>
-  <h1>MvStickyでできること</h1>
-  <p class="lead">MvStickyは、デスクトップ上に貼り付く付箋へ、テキスト・画像・動画・音声・URLブラウザをまとめて置ける、常駐型メディア付箋アプリです。</p>
-  <section class="grid">
-    <article class="card"><h3>テキスト付箋</h3><p>タイトルと本文を持つ付箋を作成できます。色、透明度、フォント、文字色、文字サイズを付箋ごとに調整できます。</p></article>
-    <article class="card"><h3>メディア添付</h3><p>画像、動画、音声、PDF、Markdown、通常ファイルを付箋へ貼り付けられます。ExplorerからのDrag & Dropやクリップボード貼り付けに対応します。</p></article>
-    <article class="card"><h3>付箋内ブラウザ</h3><p>HTTP/HTTPS URLをWebView2で付箋内に表示できます。ホーム、更新、戻る/進む、URL再設定、お気に入り、定期更新に対応します。</p></article>
-    <article class="card"><h3>メディアサイズ調整</h3><p>本文欄とメディア欄の比率、メディアごとの横幅・縦幅、内部ズームや表示位置を調整して保存できます。</p></article>
-    <article class="card"><h3>アラーム</h3><p>ワンタイム、毎日定刻、毎時指定分、タイマーで付箋を通知できます。標準音または任意の音声ファイルを指定できます。</p></article>
-    <article class="card"><h3>検索・パレット・履歴</h3><p>付箋検索、トレイの付箋パレット、削除付箋履歴から、目的の付箋を探して表示・復元できます。</p></article>
-    <article class="card"><h3>WebView2拡張機能</h3><p>解凍済みChrome/Edge拡張フォルダをWebView2へInstallできます。Install HelpでProfileや拡張IDを確認できます。</p></article>
-    <article class="card"><h3>日本語/英語UI</h3><p>OS表示言語が日本語なら日本語、非日本語環境では英語へ自動フォールバックします。</p></article>
-  </section>
-  <div class="note">保存先は主に <code>%APPDATA%\MvSticky</code> です。大きな動画や音声を貼り付ける場合は、コピー容量に注意してください。</div>
-</main><section><h2>Google Drive Cloud転送</h2><p>付箋の右クリックメニューから、付箋1件をGoogle Driveへ手動転送できます。初回転送時だけGoogle公式ログインを開きます。既定上限は256MBで、超過時は何も転送しません。画像・文書・音声・動画・その他添付を種類別に選択できます。パスワードは保存せず、OAuthトークンはWindows DPAPIで暗号化します。復旧用バックアップとは別機能です。OneDriveは将来対応予定です。</p></section>
-<section><h2>サンプルデータの配布</h2><p>v0.5.62以降は、リポジトリルートの <code>SamplePack.ps1</code> で <code>_SampleSource/sample-source.json</code> からPWA公開用の <code>mobile-pwa/public/samples/&lt;samplePackId&gt;/sample-pack.json</code> と <code>media/</code> を生成できます。PWAの設定画面にある「サンプルをDriveへ取り込む」を押すと、現在接続中のGoogleアカウントのDrive appDataFolderへサンプル付箋とメディアをコピーします。ローカル実パスはDriveへ書き込みません。</p></section>
-</body></html>
+<!doctype html><html lang="ja"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>MvSticky v0.7.39 - 機能紹介</title><style>
+:root{color-scheme:dark;--bg:#0b0d11;--panel:#13171d;--panel2:#181d25;--line:#343c49;--fg:#eef3f8;--muted:#aeb9c8;--accent:#74d9b4;--blue:#78bfff;--yellow:#ffd269;--orange:#ff9d42;--danger:#ff7d8d;--code:#080a0e}
+*{box-sizing:border-box}html{scroll-behavior:smooth}body{margin:0;background:linear-gradient(145deg,#0b0d11,#10151b 48%,#090b0f);color:var(--fg);font-family:'Segoe UI','Yu Gothic UI',Meiryo,sans-serif;line-height:1.72;font-size:16px}main{max-width:1160px;margin:auto;padding:28px 24px 64px}a{color:var(--blue)}a:hover{color:#a8d8ff}.top{display:flex;gap:14px;justify-content:space-between;align-items:flex-start;flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:18px;margin-bottom:24px}.switch{background:#11161c;border:1px solid var(--line);border-radius:9px;padding:7px 11px;white-space:nowrap}.switch a{text-decoration:none}.eyebrow{color:var(--muted);font-size:13px;letter-spacing:.06em;text-transform:uppercase}.lead{color:#d5dde7;font-size:18px;max-width:900px}h1{font-size:34px;margin:5px 0 8px;color:var(--accent)}h2{font-size:23px;color:var(--yellow);margin:34px 0 12px;border-bottom:1px solid #272e38;padding-bottom:6px}h3{color:#a9d8ff;margin:22px 0 7px}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:14px}.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px}.card h3{margin-top:0}.note,.warn{border-radius:10px;padding:13px 15px;margin:14px 0}.note{background:#10251e;border:1px solid #2d725b}.warn{background:#2a2111;border:1px solid #7b5d20;color:#ffe9aa}table{width:100%;border-collapse:separate;border-spacing:0;background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden;margin:10px 0 18px}th,td{text-align:left;vertical-align:top;padding:10px 12px;border-bottom:1px solid #29313b}tr:last-child td{border-bottom:0}th{background:#191f27;color:#a9d8ff;font-weight:600}code,kbd{background:var(--code);border:1px solid #3a4350;border-radius:5px;padding:1px 6px;color:#f7f8fa}kbd{white-space:nowrap}.toc{columns:2;column-gap:30px}.toc a{display:block;padding:2px 0}.small{color:var(--muted);font-size:14px}.pill{display:inline-block;border:1px solid #405064;border-radius:999px;padding:2px 9px;margin:2px 4px 2px 0;color:#cfe7ff;background:#111821}@media(max-width:720px){body{font-size:15px}main{padding:20px 14px 48px}h1{font-size:28px}.toc{columns:1}table{font-size:14px}}
+</style></head><body><main><div class="top"><div><div class="eyebrow">MvSticky PC Help / v0.7.39</div><h1>MvSticky でできること</h1><p class="lead">付箋を「文字だけのメモ」から、デスクトップ上の小さなメディアワークスペースへ拡張するWindowsアプリです。</p></div><div class="switch">日本語 ｜ <a href="MvStickyFeatures.en.html">English</a><br><a href="MvStickyUsage.ja.html">詳しい使い方</a></div></div>
+<div class="grid"><article class="card"><h3>テキスト付箋</h3><p>タイトルと本文、色、透明度、フォント、文字サイズ・文字色を付箋ごとに保持します。</p></article><article class="card"><h3>画像・動画・音声・文書</h3><p>Explorerやクリップボードからメディアを貼り付け、付箋内で一覧・プレビュー・再生できます。</p></article><article class="card"><h3>URL / WebView2</h3><p>URLカードに加えてブラウザ枠を持つ付箋を作れます。Webページをデスクトップへ常設できます。</p></article><article class="card"><h3>サムネイル表示</h3><p>通常→2倍→サムネイルを切り替え、デスクトップを省スペース化。クリック/ホバーの拡大プレビューにも対応します。</p></article><article class="card"><h3>付箋マップ</h3><p>複数モニター上の付箋を縮小表示し、現在位置を俯瞰。プレビュー、複数選択、整列、F5更新ができます。</p></article><article class="card"><h3>Ctrl / 矩形で複数選択</h3><p>Ctrl+クリックまたはデスクトップの矩形選択で複数付箋を選択し、まとめて移動・整列できます。</p></article><article class="card"><h3>スマホ付箋</h3><p>PWAで作った新規付箋を端末別タブで確認し、カードをDrag & DropしてPCデスクトップへ配置できます。</p></article><article class="card"><h3>Google Drive連携</h3><p>Drive appDataFolderをPC/PWAの受け渡しに利用。Drive管理、接続管理、転送ログなどを備えます。</p></article><article class="card"><h3>検索・削除履歴</h3><p>付箋検索と削除付箋履歴で大量の付箋を管理し、必要な付箋を探して復元できます。</p></article><article class="card"><h3>位置プリセット</h3><p>複数モニター環境の配置を保存して呼び出せます。全表示、全非表示、タイル整列も利用できます。</p></article><article class="card"><h3>ダークUI / 日英表示</h3><p>管理画面は黒系ダークUIを基調にし、日本語OS以外では英語へフォールバックします。</p></article><article class="card"><h3>ローカルファースト</h3><p>PCローカル付箋を基本データとして扱い、Cloud同期でローカル付箋を無断上書きしない方針です。</p></article></div>
+<h2>PC版とPWA版の役割</h2><table><tr><th>PC</th><th>Google Drive appDataFolder</th><th>PWA</th></tr><tr><td>ローカル付箋の基本データ。編集、配置、メディア、複数選択、付箋マップ。</td><td>PC/PWA間で受け渡す公開スナップショット/添付データ。</td><td>スマホからの閲覧・新規付箋追加・メディア利用。PCへの取り込みは明示的に行います。</td></tr></table>
+<div class="note">詳しい操作は <a href="MvStickyUsage.ja.html">MvStickyの使い方</a> を参照してください。</div><p class="small">MvSticky v0.7.39</p></main></body></html>

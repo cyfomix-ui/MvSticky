@@ -4022,6 +4022,9 @@ public void ToggleThumbnailDisplayFromPalette()
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋幅合わせ", "Match selected note width"), () => SelectedNotesCommandRequested?.Invoke("MatchWidth")));
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋高さ合わせ", "Match selected note height"), () => SelectedNotesCommandRequested?.Invoke("MatchHeight")));
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("均等割", "Distribute evenly"), () => SelectedNotesCommandRequested?.Invoke("Distribute")));
+        menu.Items.Add(new WinFormsToolStripSeparator());
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("左から寄せて整列", "Pack from left"), () => SelectedNotesCommandRequested?.Invoke("PackLeft")));
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("上から寄せて整列", "Pack from top"), () => SelectedNotesCommandRequested?.Invoke("PackTop")));
         ShowDarkWinFormsMenu(menu);
     }
 

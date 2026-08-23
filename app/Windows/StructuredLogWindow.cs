@@ -13,6 +13,7 @@ using System.Windows.Input;
 using System.Windows.Media;
 using System.Windows.Threading;
 using MvSticky.Cloud;
+using MvSticky.Services;
 
 namespace MvSticky.Windows;
 
@@ -66,18 +67,18 @@ public sealed class StructuredLogWindow : Window
         _root.RowDefinitions.Add(_detailRow);
 
         var bar = new DockPanel { LastChildFill = true, Margin = new Thickness(0, 0, 0, 8) };
-        var refresh = CreateButton("更新"); refresh.Click += (_, _) => Reload(); bar.Children.Add(refresh);
-        var open = CreateButton("ログフォルダ"); open.Click += (_, _) => OpenLogFolder(); bar.Children.Add(open);
-        var copy = CreateButton("コピー"); bar.Children.Add(copy);
+        var refresh = CreateButton(UiText.T("更新", "Refresh")); refresh.Click += (_, _) => Reload(); bar.Children.Add(refresh);
+        var open = CreateButton(UiText.T("ログフォルダ", "Log folder")); open.Click += (_, _) => OpenLogFolder(); bar.Children.Add(open);
+        var copy = CreateButton(UiText.T("コピー", "Copy")); bar.Children.Add(copy);
 
         _level = CreateComboBox(118);
-        _level.ItemsSource = new[] { "すべて", "Error", "Warning", "Info", "Success" };
+        _level.ItemsSource = new[] { UiText.T("すべて", "All"), "Error", "Warning", "Info", "Success" };
         _level.SelectedIndex = 0;
         _level.SelectionChanged += (_, _) => ApplyFilter();
         bar.Children.Add(_level);
 
         _sizePreset = CreateComboBox(112);
-        _sizePreset.ItemsSource = new[] { "狭い", "標準", "広い" };
+        _sizePreset.ItemsSource = new[] { UiText.T("狭い", "Narrow"), UiText.T("標準", "Standard"), UiText.T("広い", "Wide") };
         _sizePreset.SelectedIndex = 0;
         _sizePreset.SelectionChanged += (_, _) => ApplySizePreset();
         bar.Children.Add(_sizePreset);
@@ -98,8 +99,21 @@ public sealed class StructuredLogWindow : Window
             VerticalGridLinesBrush = BorderGray, RowBackground = WindowBackground, AlternatingRowBackground = PanelBackground,
             CanUserResizeColumns = true, CanUserSortColumns = true, EnableRowVirtualization = true
         };
-        foreach (var c in new[] { ("日時","Time",150d),("レベル","Level",82d),("処理","Action",130d),("付箋","Title",160d),("noteId","ShortNoteId",90d),("ファイル","FileName",160d),("状態","State",110d),("進捗","Progress",85d),("サイズ","SizeText",95d),("結果","Result",120d),("エラー","ErrorCode",115d) })
-            _grid.Columns.Add(new DataGridTextColumn { Header = c.Item1, Binding = new Binding(c.Item2), Width = new DataGridLength(c.Item3) });
+        foreach (var c in new[]
+        {
+            (Ja: "日時", En: "Time", Path: "Time", Width: 150d),
+            (Ja: "レベル", En: "Level", Path: "Level", Width: 82d),
+            (Ja: "処理", En: "Action", Path: "Action", Width: 130d),
+            (Ja: "付箋", En: "Note", Path: "Title", Width: 160d),
+            (Ja: "noteId", En: "noteId", Path: "ShortNoteId", Width: 90d),
+            (Ja: "ファイル", En: "File", Path: "FileName", Width: 160d),
+            (Ja: "状態", En: "State", Path: "State", Width: 110d),
+            (Ja: "進捗", En: "Progress", Path: "Progress", Width: 85d),
+            (Ja: "サイズ", En: "Size", Path: "SizeText", Width: 95d),
+            (Ja: "結果", En: "Result", Path: "Result", Width: 120d),
+            (Ja: "エラー", En: "Error", Path: "ErrorCode", Width: 115d)
+        })
+            _grid.Columns.Add(new DataGridTextColumn { Header = UiText.T(c.Ja, c.En), Binding = new Binding(c.Path), Width = new DataGridLength(c.Width) });
         _grid.ColumnHeaderStyle = CreateColumnHeaderStyle();
         _grid.CellStyle = CreateCellStyle();
         _grid.RowStyle = CreateRowStyle();
@@ -122,6 +136,7 @@ public sealed class StructuredLogWindow : Window
         _root.Children.Add(_tree);
 
         Content = _root;
+        UiText.ApplyToWindow(this);
         _timer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(3) };
         _timer.Tick += (_, _) => Reload(false);
         Loaded += (_, _) => { ApplySizePreset(); Reload(); _timer.Start(); };
@@ -172,11 +187,11 @@ public sealed class StructuredLogWindow : Window
         try
         {
             using var doc = JsonDocument.Parse(row.Raw);
-            _tree.Items.Add(BuildNode("ログイベント", doc.RootElement));
+            _tree.Items.Add(BuildNode(UiText.T("ログイベント", "Log event"), doc.RootElement));
         }
         catch
         {
-            _tree.Items.Add(new TreeViewItem { Header = "解析不能", Items = { new TreeViewItem { Header = Redact(row.Raw) } } });
+            _tree.Items.Add(new TreeViewItem { Header = UiText.T("解析不能", "Unparsed"), Items = { new TreeViewItem { Header = Redact(row.Raw) } } });
         }
         _tree.Visibility = Visibility.Visible;
         _splitter.Visibility = Visibility.Visible;
@@ -237,14 +252,14 @@ public sealed class StructuredLogWindow : Window
 
     private void ApplySizePreset()
     {
-        var preset = _sizePreset.SelectedItem?.ToString() ?? "狭い";
-        Width = preset switch { "標準" => 880, "広い" => 1160, _ => 650 };
+        var preset = _sizePreset.SelectedIndex;
+        Width = preset switch { 1 => 880, 2 => 1160, _ => 650 };
     }
 
     private void OpenLogFolder()
     {
         var directory = Path.GetDirectoryName(_path);
-        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) { _status.Text = "ログフォルダが見つかりません"; return; }
+        if (string.IsNullOrWhiteSpace(directory) || !Directory.Exists(directory)) { _status.Text = UiText.T("ログフォルダが見つかりません", "Log folder was not found"); return; }
         Process.Start(new ProcessStartInfo("explorer.exe", directory) { UseShellExecute = true });
     }
 
@@ -261,9 +276,9 @@ public sealed class StructuredLogWindow : Window
                 _grid.SelectedItem = filtered?.FirstOrDefault(x => x.Raw == selected);
             }
             if (_grid.SelectedItem is null) ShowTree(null);
-            _status.Text = $"{_rows.Count:N0} 件 / {Path.GetFileName(_path)}";
+            _status.Text = UiText.T($"{_rows.Count:N0} 件 / {Path.GetFileName(_path)}", $"{_rows.Count:N0} items / {Path.GetFileName(_path)}");
         }
-        catch (Exception ex) { _status.Text = "読込失敗: " + ex.Message; }
+        catch (Exception ex) { _status.Text = UiText.T("読込失敗: ", "Load failed: ") + ex.Message; }
     }
 
     private List<LogRow> ReadRows()
@@ -282,7 +297,7 @@ public sealed class StructuredLogWindow : Window
     private void ApplyFilter()
     {
         var q = _search.Text.Trim(); var lv = _level.SelectedItem?.ToString();
-        _grid.ItemsSource = _rows.Where(r => (lv == "すべて" || string.Equals(r.Level, lv, StringComparison.OrdinalIgnoreCase)) && (q.Length == 0 || r.SearchText.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
+        _grid.ItemsSource = _rows.Where(r => (_level.SelectedIndex == 0 || string.Equals(r.Level, lv, StringComparison.OrdinalIgnoreCase)) && (q.Length == 0 || r.SearchText.Contains(q, StringComparison.OrdinalIgnoreCase))).ToList();
     }
 
     private static TreeViewItem BuildNode(string name, JsonElement e)

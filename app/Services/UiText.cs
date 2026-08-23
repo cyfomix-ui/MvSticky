@@ -5,6 +5,7 @@ using System.Runtime.InteropServices;
 using System.Text.RegularExpressions;
 using System.Windows;
 using System.Windows.Controls;
+using System.Windows.Controls.Primitives;
 using System.Windows.Media;
 using WinFormsToolStrip = System.Windows.Forms.ToolStrip;
 using WinFormsToolStripItem = System.Windows.Forms.ToolStripItem;
@@ -65,16 +66,138 @@ public static class UiText
 
     public static void ApplyToWindow(Window window)
     {
-        if (UseJapanese || window is null)
+        if (window is null)
         {
             return;
         }
 
-        window.Title = Translate(window.Title);
+        ApplyModernWindowTheme(window);
+
+        if (!UseJapanese)
+        {
+            window.Title = Translate(window.Title);
+            if (window.Content is DependencyObject content)
+            {
+                ApplyToVisualTree(content);
+            }
+        }
+
+        // Some WPF controls (DataGrid headers, generated item containers, etc.) do not
+        // exist in the visual tree until Loaded. Finish the theme/localization once then.
+        RoutedEventHandler? loadedHandler = null;
+        loadedHandler = (_, _) =>
+        {
+            window.Loaded -= loadedHandler;
+            ApplyModernWindowTheme(window);
+            if (!UseJapanese)
+            {
+                window.Title = Translate(window.Title);
+                if (window.Content is DependencyObject loadedContent) ApplyToVisualTree(loadedContent);
+            }
+        };
+        window.Loaded += loadedHandler;
+    }
+
+    private static void ApplyModernWindowTheme(Window window)
+    {
+        // Sticky/content presentation windows intentionally keep their own note/media styling.
+        var name = window.GetType().Name;
+        if (name is "StickyNoteWindow" or "PreviewWindow" or "ThumbnailHoverPreviewWindow" or
+            "NoteMiniPreviewWindow" or "SplashWindow" or "WebThumbnailCaptureWindow" or
+            "DocumentPageGalleryWindow" or "ScreenRegionSelectorForm")
+        {
+            return;
+        }
+
+        window.Background ??= new SolidColorBrush(Color.FromRgb(16, 18, 22));
+        window.Foreground = new SolidColorBrush(Color.FromRgb(238, 241, 246));
+        window.FontSize = Math.Max(window.FontSize, 13.5);
+
         if (window.Content is DependencyObject content)
         {
-            ApplyToVisualTree(content);
+            ApplyModernControls(content, new HashSet<DependencyObject>());
         }
+    }
+
+    private static void ApplyModernControls(DependencyObject node, HashSet<DependencyObject> visited)
+    {
+        if (!visited.Add(node)) return;
+
+        if (node is Button button)
+        {
+            button.FontSize = Math.Max(button.FontSize, 13.5);
+            var hasCustomTemplate = button.ReadLocalValue(Control.TemplateProperty) != DependencyProperty.UnsetValue;
+            if (!hasCustomTemplate)
+            {
+                button.Foreground = new SolidColorBrush(Color.FromRgb(240, 243, 248));
+                button.Background = new SolidColorBrush(Color.FromRgb(35, 39, 47));
+                button.BorderBrush = new SolidColorBrush(Color.FromRgb(86, 96, 116));
+                button.BorderThickness = new Thickness(1);
+                if (button.Padding.Left == 0 && button.Padding.Top == 0 && button.Padding.Right == 0 && button.Padding.Bottom == 0)
+                    button.Padding = new Thickness(12, 6, 12, 6);
+                button.Template = CreateRoundedButtonTemplate(6);
+            }
+        }
+        else if (node is TextBox textBox)
+        {
+            textBox.FontSize = Math.Max(textBox.FontSize, 13.5);
+            textBox.Foreground = new SolidColorBrush(Color.FromRgb(242, 244, 248));
+            textBox.Background = new SolidColorBrush(Color.FromRgb(21, 24, 30));
+            textBox.BorderBrush = new SolidColorBrush(Color.FromRgb(72, 82, 100));
+        }
+        else if (node is ComboBox comboBox)
+        {
+            comboBox.FontSize = Math.Max(comboBox.FontSize, 13.5);
+            comboBox.Foreground = new SolidColorBrush(Color.FromRgb(240, 243, 248));
+            comboBox.Background = new SolidColorBrush(Color.FromRgb(29, 33, 40));
+        }
+        else if (node is CheckBox checkBox)
+        {
+            checkBox.FontSize = Math.Max(checkBox.FontSize, 13.5);
+            if (checkBox.Foreground == null || checkBox.Foreground == Brushes.Black)
+                checkBox.Foreground = new SolidColorBrush(Color.FromRgb(236, 239, 244));
+        }
+        else if (node is TextBlock textBlock && textBlock.FontSize > 0)
+        {
+            textBlock.FontSize = Math.Max(textBlock.FontSize, 13.5);
+        }
+
+        foreach (var child in LogicalTreeHelper.GetChildren(node))
+        {
+            if (child is DependencyObject dependencyChild) ApplyModernControls(dependencyChild, visited);
+        }
+
+        int count;
+        try { count = VisualTreeHelper.GetChildrenCount(node); } catch { count = 0; }
+        for (var i = 0; i < count; i++) ApplyModernControls(VisualTreeHelper.GetChild(node, i), visited);
+    }
+
+    private static ControlTemplate CreateRoundedButtonTemplate(double radius)
+    {
+        var template = new ControlTemplate(typeof(Button));
+        var border = new FrameworkElementFactory(typeof(Border));
+        border.SetValue(Border.CornerRadiusProperty, new CornerRadius(radius));
+        border.SetBinding(Border.BackgroundProperty, new System.Windows.Data.Binding(nameof(Control.Background)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(Border.BorderBrushProperty, new System.Windows.Data.Binding(nameof(Control.BorderBrush)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.SetBinding(Border.BorderThicknessProperty, new System.Windows.Data.Binding(nameof(Control.BorderThickness)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        var presenter = new FrameworkElementFactory(typeof(ContentPresenter));
+        presenter.SetValue(FrameworkElement.HorizontalAlignmentProperty, HorizontalAlignment.Center);
+        presenter.SetValue(FrameworkElement.VerticalAlignmentProperty, VerticalAlignment.Center);
+        presenter.SetBinding(FrameworkElement.MarginProperty, new System.Windows.Data.Binding(nameof(Control.Padding)) { RelativeSource = new System.Windows.Data.RelativeSource(System.Windows.Data.RelativeSourceMode.TemplatedParent) });
+        border.AppendChild(presenter);
+        template.VisualTree = border;
+
+        var hover = new Trigger { Property = UIElement.IsMouseOverProperty, Value = true };
+        hover.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(48, 54, 66))));
+        template.Triggers.Add(hover);
+        var pressed = new Trigger { Property = ButtonBase.IsPressedProperty, Value = true };
+        pressed.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(26, 30, 37))));
+        template.Triggers.Add(pressed);
+        var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
+        disabled.Setters.Add(new Setter(Control.ForegroundProperty, new SolidColorBrush(Color.FromRgb(137, 143, 154))));
+        disabled.Setters.Add(new Setter(Control.BackgroundProperty, new SolidColorBrush(Color.FromRgb(28, 31, 37))));
+        template.Triggers.Add(disabled);
+        return template;
     }
 
     public static void ApplyToVisualTree(DependencyObject root)
@@ -229,6 +352,39 @@ public static class UiText
         ["保存フォルダを開く"] = "Open data folder",
 
         ["ドライブ管理"] = "Drive Manager",
+        ["MvSticky 転送ログ"] = "MvSticky Transfer Log",
+        ["MvSticky 動作ログ"] = "MvSticky Activity Log",
+        ["MvSticky 接続管理"] = "MvSticky Connection Manager",
+        ["MvSticky ドライブ管理"] = "MvSticky Drive Manager",
+        ["MvSticky 新規スマホ付箋"] = "MvSticky New Mobile Notes",
+        ["ログフォルダ"] = "Log folder",
+        ["狭い"] = "Narrow",
+        ["広い"] = "Wide",
+        ["日時"] = "Time",
+        ["レベル"] = "Level",
+        ["処理"] = "Action",
+        ["ファイル"] = "File",
+        ["状態"] = "State",
+        ["進捗"] = "Progress",
+        ["サイズ"] = "Size",
+        ["結果"] = "Result",
+        ["エラー"] = "Error",
+        ["解析不能"] = "Unparsed",
+        ["ログイベント"] = "Log event",
+        ["接続管理"] = "Connection Manager",
+        ["スマホ付箋"] = "Mobile Notes",
+        ["ログ表示"] = "Logs",
+        ["転送"] = "Transfer",
+        ["動作"] = "Activity",
+        ["付箋整列"] = "Arrange notes",
+        ["位置設定"] = "Position presets",
+        ["ジオメトリ呼出"] = "Load geometry",
+        ["矩形選択"] = "Region select",
+        ["新規スマホ付箋"] = "New mobile notes",
+        ["更新"] = "Refresh",
+        ["全体"] = "All",
+        ["その他"] = "Other",
+        ["ドライブ上から削除"] = "Delete from Drive",
         ["転送ログ表示"] = "Show transfer log",
         ["動作ログ表示"] = "Show activity log",
         ["Localフォルダを開く"] = "Open local folder",

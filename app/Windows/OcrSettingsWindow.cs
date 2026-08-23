@@ -35,6 +35,7 @@ public sealed class OcrSettingsWindow : Window
 
         var root = new DockPanel { Margin = new Thickness(16) };
         Content = root;
+        UiText.ApplyToWindow(this);
 
         var title = new TextBlock
         {

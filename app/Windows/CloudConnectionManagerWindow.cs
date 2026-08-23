@@ -53,6 +53,7 @@ public sealed class CloudConnectionManagerWindow : Window
         stack.Children.Add(_retryButton);card.Child=stack;_loadingOverlay.Child=card;Grid.SetRow(_loadingOverlay,1);System.Windows.Controls.Panel.SetZIndex(_loadingOverlay,10);root.Children.Add(_loadingOverlay);
 
         Content=root;
+        UiText.ApplyToWindow(this);
         Loaded+=async(_,_)=>{if(!_loadedOnce)await ReloadAsync();};
     }
     private static Style HeaderStyle()

@@ -1232,6 +1232,9 @@ public sealed class NotePaletteWindow : Window
         AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋幅合わせ", "Match selected note width"), "MatchWidth", _selectedNoteIds.Count >= 2);
         AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋高さ合わせ", "Match selected note height"), "MatchHeight", _selectedNoteIds.Count >= 2);
         AddSelectedNotesCommandMenuItem(menu, UiText.T("均等割", "Distribute evenly"), "Distribute", _selectedNoteIds.Count >= 3);
+        menu.Items.Add(new Separator());
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("左から寄せて整列", "Pack from left"), "PackLeft", _selectedNoteIds.Count >= 2);
+        AddSelectedNotesCommandMenuItem(menu, UiText.T("上から寄せて整列", "Pack from top"), "PackTop", _selectedNoteIds.Count >= 2);
         menu.IsOpen = true;
     }
 

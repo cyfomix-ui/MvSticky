@@ -35,6 +35,8 @@ using WpfMessageBoxButton = System.Windows.MessageBoxButton;
 using WpfMessageBoxImage = System.Windows.MessageBoxImage;
 using WpfMessageBoxResult = System.Windows.MessageBoxResult;
 using WinFormsContextMenuStrip = System.Windows.Forms.ContextMenuStrip;
+using WinFormsFolderBrowserDialog = System.Windows.Forms.FolderBrowserDialog;
+using WinFormsDialogResult = System.Windows.Forms.DialogResult;
 using WinFormsControl = System.Windows.Forms.Control;
 using WinFormsNotifyIcon = System.Windows.Forms.NotifyIcon;
 using WinFormsScreen = System.Windows.Forms.Screen;
@@ -583,6 +585,7 @@ public sealed class AppController : IDisposable
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(UiText.T("ドライブ管理", "Drive Manager"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenCloudDriveManager));
         menu.Items.Add(UiText.T("接続管理", "Connection Manager"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenCloudConnectionManager));
+        menu.Items.Add(UiText.T("スマホ付箋", "Mobile notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenNewMobileNotes));
 
         var logMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("ログ表示", "Logs"));
         logMenu.DropDownItems.Add(UiText.T("転送", "Transfer"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => new MvSticky.Windows.StructuredLogWindow("MvSticky 転送ログ", _cloudTransferLog.LogFilePath).Show()));
@@ -617,6 +620,8 @@ public sealed class AppController : IDisposable
         var helpMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("Help", "Help"));
         helpMenu.DropDownItems.Add(UiText.T("MvStickyでできること", "What MvSticky can do"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Features)));
         helpMenu.DropDownItems.Add(UiText.T("MvStickyの使い方", "How to use MvSticky"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => OpenHelpDocument(HelpDocumentTopic.Usage)));
+        helpMenu.DropDownItems.Add(new WinFormsToolStripSeparator());
+        helpMenu.DropDownItems.Add(UiText.T("Helpファイルを設定", "Install Help files"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(InstallHelpFilesFromFolder));
         menu.Items.Add(helpMenu);
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(UiText.T("終了", "Exit"), null, (_, _) => Exit());
@@ -1851,6 +1856,45 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         }
     }
 
+    private static void InstallHelpFilesFromFolder()
+    {
+        using var dialog = new WinFormsFolderBrowserDialog
+        {
+            Description = UiText.T(
+                "MvStickyのHelpファイルが入っているフォルダを選択してください。\n選択フォルダの内容をプログラムフォルダのHelpへ上書きコピーします。",
+                "Select the folder that contains the MvSticky Help files.\nIts contents will be copied into the program Help folder, overwriting existing files."),
+            ShowNewFolderButton = false,
+            UseDescriptionForTitle = true
+        };
+
+        if (dialog.ShowDialog() != WinFormsDialogResult.OK || string.IsNullOrWhiteSpace(dialog.SelectedPath))
+        {
+            return;
+        }
+
+        try
+        {
+            var copied = HelpDocumentService.InstallFromFolder(dialog.SelectedPath);
+            WpfMessageBox.Show(
+                UiText.T(
+                    $"Helpファイルを設定しました。\nコピー先: {HelpDocumentService.PackagedHelpDirectory}\nコピー数: {copied}",
+                    $"Help files were installed.\nDestination: {HelpDocumentService.PackagedHelpDirectory}\nFiles copied: {copied}"),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Information);
+        }
+        catch (Exception ex)
+        {
+            WpfMessageBox.Show(
+                UiText.T(
+                    "Helpファイルの設定に失敗しました。\nプログラムフォルダへの書き込み権限と選択フォルダを確認してください。\n",
+                    "Failed to install Help files.\nCheck write permission for the program folder and the selected source folder.\n") + ex.Message,
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Error);
+        }
+    }
+
     private void OpenAbout()
     {
         var window = new AboutWindow();
@@ -2205,6 +2249,12 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
             case "Distribute":
                 DistributeDesktopSelectedNotes(selected, displayBounds);
                 break;
+            case "PackLeft":
+                PackDesktopSelectedNotesLeft(selected, displayBounds);
+                break;
+            case "PackTop":
+                PackDesktopSelectedNotesTop(selected, displayBounds);
+                break;
             default:
                 return;
         }
@@ -2219,6 +2269,54 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
 
         Save();
         UpdateDesktopSelectionVisuals();
+    }
+
+    private static void PackDesktopSelectedNotesLeft(
+        IReadOnlyList<StickyNote> selected,
+        IReadOnlyDictionary<Guid, WpfRect> displayBounds)
+    {
+        if (selected.Count < 2)
+        {
+            return;
+        }
+
+        var ordered = selected
+            .OrderBy(n => displayBounds[n.Id].Left)
+            .ThenBy(n => displayBounds[n.Id].Top)
+            .ToList();
+        var left = ordered.Min(n => displayBounds[n.Id].Left);
+        var top = ordered.Min(n => displayBounds[n.Id].Top);
+        var cursor = left;
+        foreach (var note in ordered)
+        {
+            note.Left = cursor;
+            note.Top = top;
+            cursor += displayBounds[note.Id].Width;
+        }
+    }
+
+    private static void PackDesktopSelectedNotesTop(
+        IReadOnlyList<StickyNote> selected,
+        IReadOnlyDictionary<Guid, WpfRect> displayBounds)
+    {
+        if (selected.Count < 2)
+        {
+            return;
+        }
+
+        var ordered = selected
+            .OrderBy(n => displayBounds[n.Id].Top)
+            .ThenBy(n => displayBounds[n.Id].Left)
+            .ToList();
+        var left = ordered.Min(n => displayBounds[n.Id].Left);
+        var top = ordered.Min(n => displayBounds[n.Id].Top);
+        var cursor = top;
+        foreach (var note in ordered)
+        {
+            note.Left = left;
+            note.Top = cursor;
+            cursor += displayBounds[note.Id].Height;
+        }
     }
 
     private static void DistributeDesktopSelectedNotes(
