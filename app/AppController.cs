@@ -97,6 +97,7 @@ public sealed class AppController : IDisposable
     private WinFormsTimer? _traySingleClickTimer;
     private AppSettings _settings;
     private bool _isExiting;
+    private int _disposeState;
     private IntPtr _mouseHookHandle = IntPtr.Zero;
     private LowLevelMouseProc? _mouseProc;
     private int _desktopClickCount;
@@ -1853,12 +1854,6 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
     private void OpenAbout()
     {
         var window = new AboutWindow();
-        var owner = WpfApplication.Current.Windows.OfType<WpfWindow>().FirstOrDefault(w => w.IsVisible && w is not AboutWindow);
-        if (owner is not null)
-        {
-            window.Owner = owner;
-        }
-
         window.ShowDialog();
     }
 
@@ -3391,6 +3386,7 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
 
     private void Exit()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
         _isExiting = true;
         Save();
         foreach (var win in _windows.Values.ToList())
@@ -3419,6 +3415,8 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
 
     public void Dispose()
     {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
+
         if (!_isExiting)
         {
             Save();

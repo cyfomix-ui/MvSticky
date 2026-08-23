@@ -11,6 +11,7 @@ public sealed class AppSettings
     public double DefaultFontSize { get; set; } = 15;
     public double ThumbnailHoverScale { get; set; } = 1.0;
     public bool ThumbnailHoverPreviewEnabled { get; set; } = true;
+    public string SkippedUpdateVersion { get; set; } = string.Empty;
     public string DefaultFontColor { get; set; } = "#FF262219";
     public int NextColorIndex { get; set; } = 0;
     public bool StickySaverEnabled { get; set; }

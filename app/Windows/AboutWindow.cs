@@ -5,6 +5,7 @@ using MvSticky.Services;
 using WpfBitmapImage = System.Windows.Media.Imaging.BitmapImage;
 using WpfBrushes = System.Windows.Media.Brushes;
 using WpfButton = System.Windows.Controls.Button;
+using WpfCheckBox = System.Windows.Controls.CheckBox;
 using WpfColor = System.Windows.Media.Color;
 using WpfFontWeights = System.Windows.FontWeights;
 using WpfGrid = System.Windows.Controls.Grid;
@@ -35,18 +36,23 @@ namespace MvSticky.Windows;
 
 public sealed class AboutWindow : WpfWindow
 {
-    private readonly UpdateService _updateService = new();
+    private readonly UpdateService _updateService;
+    private readonly SettingsStore _settingsStore = new();
     private readonly WpfTextBlock _statusText;
     private readonly WpfButton _checkButton;
     private readonly WpfButton _installButton;
+    private readonly WpfCheckBox _skipVersionCheckBox;
     private UpdateInfo? _latest;
+    private bool _loadingSkipState;
 
-    public AboutWindow()
+    public AboutWindow(UpdateService? updateService = null, UpdateInfo? initialUpdate = null)
     {
+        _updateService = updateService ?? new UpdateService();
+        _latest = initialUpdate;
         Title = "MvSticky について";
         Width = 720;
         Height = 430;
-        WindowStartupLocation = WpfWindowStartupLocation.CenterScreen;
+        WindowStartupLocation = WpfWindowStartupLocation.Manual;
         ResizeMode = WpfResizeMode.NoResize;
         WindowStyle = WpfWindowStyle.SingleBorderWindow;
         Background = new WpfSolidColorBrush(WpfColor.FromRgb(22, 22, 22));
@@ -146,6 +152,18 @@ public sealed class AboutWindow : WpfWindow
         updateButtons.Children.Add(_installButton);
         content.Children.Add(updateButtons);
 
+        _skipVersionCheckBox = new WpfCheckBox
+        {
+            Content = UiText.T("このVersionはSkipする", "Skip this version"),
+            Foreground = WpfBrushes.White,
+            FontSize = 14,
+            Margin = new WpfThickness(0, 2, 0, 0),
+            Visibility = System.Windows.Visibility.Collapsed
+        };
+        _skipVersionCheckBox.Checked += (_, _) => SaveSkippedVersion(true);
+        _skipVersionCheckBox.Unchecked += (_, _) => SaveSkippedVersion(false);
+        content.Children.Add(_skipVersionCheckBox);
+
         var close = new WpfButton
         {
             Content = "OK",
@@ -162,7 +180,18 @@ public sealed class AboutWindow : WpfWindow
         Content = root;
         UiText.ApplyToWindow(this);
 
-        Loaded += async (_, _) => await CheckUpdateAsync(silentWhenLatest: true);
+        Loaded += async (_, _) =>
+        {
+            CenterOnPrimaryMonitor();
+            if (_latest is not null)
+            {
+                ApplyUpdateInfo(_latest, silentWhenLatest: true);
+            }
+            else
+            {
+                await CheckUpdateAsync(silentWhenLatest: true);
+            }
+        };
     }
 
     private async Task CheckUpdateAsync(bool silentWhenLatest = false)
@@ -178,21 +207,7 @@ public sealed class AboutWindow : WpfWindow
                 return;
             }
 
-            if (_latest.IsNewer)
-            {
-                _statusText.Text =
-                    UiText.T($"最新版があります: v{_latest.LatestVersion}\n", $"A newer version is available: v{_latest.LatestVersion}\n") +
-                    $"Release: {_latest.ReleaseName}\n" +
-                    $"Asset: {_latest.AssetName}";
-                _installButton.IsEnabled = !string.IsNullOrWhiteSpace(_latest.AssetUrl);
-            }
-            else
-            {
-                _statusText.Text = silentWhenLatest
-                    ? UiText.T($"現在のバージョンは最新です。v{_updateService.CurrentVersion}", $"You are on the latest version. v{_updateService.CurrentVersion}")
-                    : UiText.T($"最新版です。現在: v{_updateService.CurrentVersion} / GitHub: v{_latest.LatestVersion}", $"Latest version. Current: v{_updateService.CurrentVersion} / GitHub: v{_latest.LatestVersion}");
-                _installButton.IsEnabled = false;
-            }
+            ApplyUpdateInfo(_latest, silentWhenLatest);
         }
         catch (Exception ex)
         {
@@ -203,6 +218,74 @@ public sealed class AboutWindow : WpfWindow
         {
             SetBusy(false);
         }
+    }
+
+    private void ApplyUpdateInfo(UpdateInfo info, bool silentWhenLatest)
+    {
+        _latest = info;
+        if (info.IsNewer)
+        {
+            _statusText.Text =
+                UiText.T($"最新版があります: v{info.LatestVersion}\n", $"A newer version is available: v{info.LatestVersion}\n") +
+                $"Release: {info.ReleaseName}\n" +
+                $"Asset: {info.AssetName}";
+            _installButton.IsEnabled = !string.IsNullOrWhiteSpace(info.AssetUrl);
+            _skipVersionCheckBox.Visibility = System.Windows.Visibility.Visible;
+            LoadSkippedVersionState(info.LatestVersion);
+        }
+        else
+        {
+            _statusText.Text = silentWhenLatest
+                ? UiText.T($"現在のバージョンは最新です。v{_updateService.CurrentVersion}", $"You are on the latest version. v{_updateService.CurrentVersion}")
+                : UiText.T($"最新版です。現在: v{_updateService.CurrentVersion} / GitHub: v{info.LatestVersion}", $"Latest version. Current: v{_updateService.CurrentVersion} / GitHub: v{info.LatestVersion}");
+            _installButton.IsEnabled = false;
+            _skipVersionCheckBox.Visibility = System.Windows.Visibility.Collapsed;
+        }
+    }
+
+    private void LoadSkippedVersionState(string latestVersion)
+    {
+        _loadingSkipState = true;
+        try
+        {
+            var settings = _settingsStore.Load();
+            _skipVersionCheckBox.IsChecked = string.Equals(
+                settings.SkippedUpdateVersion,
+                latestVersion,
+                StringComparison.OrdinalIgnoreCase);
+        }
+        finally
+        {
+            _loadingSkipState = false;
+        }
+    }
+
+    private void SaveSkippedVersion(bool skip)
+    {
+        if (_loadingSkipState || _latest is null || !_latest.IsNewer)
+        {
+            return;
+        }
+
+        var settings = _settingsStore.Load();
+        if (skip)
+        {
+            settings.SkippedUpdateVersion = _latest.LatestVersion;
+        }
+        else if (string.Equals(settings.SkippedUpdateVersion, _latest.LatestVersion, StringComparison.OrdinalIgnoreCase))
+        {
+            settings.SkippedUpdateVersion = string.Empty;
+        }
+        _settingsStore.Save(settings);
+    }
+
+    private void CenterOnPrimaryMonitor()
+    {
+        var workArea = System.Windows.SystemParameters.WorkArea;
+        var width = ActualWidth > 0 ? ActualWidth : Width;
+        var height = ActualHeight > 0 ? ActualHeight : Height;
+        Left = workArea.Left + Math.Max(0, (workArea.Width - width) / 2.0);
+        Top = workArea.Top + Math.Max(0, (workArea.Height - height) / 2.0);
     }
 
     private async Task InstallUpdateAsync()

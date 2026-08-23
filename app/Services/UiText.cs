@@ -356,6 +356,7 @@ public static class UiText
         ["文字、画像、URL、音楽、動画をデスクトップへ貼り付けるメディア付箋アプリです。"] = "A media sticky-note app for placing text, images, URLs, music, and videos on the desktop.",
         ["GitHub Releaseの最新版を確認できます。"] = "You can check the latest GitHub Release.",
         ["最新版を確認"] = "Check latest version",
+        ["このVersionはSkipする"] = "Skip this version",
         ["MvSticky 付箋検索"] = "MvSticky Note Search",
         ["タイトル + 本文から検索"] = "Search title + body",
         ["アラームを有効にする"] = "Enable alarm",

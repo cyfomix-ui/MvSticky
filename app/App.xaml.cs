@@ -114,6 +114,12 @@ public partial class App : WpfApplication
                 return;
             }
 
+            var settings = new SettingsStore().Load();
+            if (string.Equals(settings.SkippedUpdateVersion, latest.LatestVersion, StringComparison.OrdinalIgnoreCase))
+            {
+                return;
+            }
+
             await Dispatcher.InvokeAsync(() =>
             {
                 if (cancellationToken.IsCancellationRequested || Current is null)
@@ -121,15 +127,7 @@ public partial class App : WpfApplication
                     return;
                 }
 
-                var window = new UpdateAvailableWindow(updateService, latest, cancellationToken);
-                var owner = Current.Windows
-                    .OfType<System.Windows.Window>()
-                    .FirstOrDefault(w => w.IsVisible && w is not SplashWindow && w is not UpdateAvailableWindow);
-                if (owner is not null)
-                {
-                    window.Owner = owner;
-                }
-
+                var window = new AboutWindow(updateService, latest);
                 window.ShowDialog();
             });
         }

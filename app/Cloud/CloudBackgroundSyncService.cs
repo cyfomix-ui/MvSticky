@@ -33,6 +33,7 @@ public sealed class CloudBackgroundSyncService : IDisposable
     private readonly Timer _timer;
     private readonly CancellationTokenSource _shutdown = new();
     private readonly SemaphoreSlim _processGate = new(1, 1);
+    private int _disposeState;
     public event EventHandler<CloudSyncStateChangedEventArgs>? StateChanged;
 
     public CloudBackgroundSyncService(CloudSyncQueueStore queue, CloudTransferLogStore log,
@@ -44,10 +45,20 @@ public sealed class CloudBackgroundSyncService : IDisposable
         _timer = new Timer(_ => _ = ProcessAsync(), null, Timeout.Infinite, Timeout.Infinite);
     }
 
-    public void Start(TimeSpan interval) => _timer.Change(TimeSpan.FromSeconds(2), interval);
-    public void StartManualOnly() => _timer.Change(Timeout.Infinite, Timeout.Infinite);
+    public void Start(TimeSpan interval)
+    {
+        if (Volatile.Read(ref _disposeState) != 0) return;
+        _timer.Change(TimeSpan.FromSeconds(2), interval);
+    }
+
+    public void StartManualOnly()
+    {
+        if (Volatile.Read(ref _disposeState) != 0) return;
+        _timer.Change(Timeout.Infinite, Timeout.Infinite);
+    }
     public void EnqueueUpload(StickyNote note, string origin = "付箋編集")
     {
+        if (Volatile.Read(ref _disposeState) != 0) return;
         _queue.CancelDelete(note.Id);
         _queue.Upsert(note.Id, CloudSyncJobKind.UploadNote, note.CloudRevision, origin: origin);
         Publish(note.Id, "Waiting", 0, $"転送要求: {origin}; NoteId={note.Id:D}");
@@ -55,11 +66,16 @@ public sealed class CloudBackgroundSyncService : IDisposable
     }
     public void EnqueueDelete(StickyNote note, TimeSpan grace, string origin = "CloudチェックOFF")
     {
+        if (Volatile.Read(ref _disposeState) != 0) return;
         _queue.Upsert(note.Id, CloudSyncJobKind.DeleteNote, note.CloudRevision, grace, origin);
         Publish(note.Id, "DeleteWaiting", 0, $"削除要求: {origin}; NoteId={note.Id:D}");
         _ = ProcessAfterDelayAsync(note.Id, grace);
     }
-    public void CancelDelete(Guid noteId) => _queue.CancelDelete(noteId);
+    public void CancelDelete(Guid noteId)
+    {
+        if (Volatile.Read(ref _disposeState) != 0) return;
+        _queue.CancelDelete(noteId);
+    }
 
     private async Task ProcessAfterDelayAsync(Guid noteId, TimeSpan delay)
     {
@@ -73,6 +89,7 @@ public sealed class CloudBackgroundSyncService : IDisposable
 
     private async Task ProcessAsync(Guid? requestedNoteId = null)
     {
+        if (Volatile.Read(ref _disposeState) != 0) return;
         if (requestedNoteId is null)
         {
             if (!await _processGate.WaitAsync(0, _shutdown.Token).ConfigureAwait(false)) return;
@@ -148,5 +165,16 @@ public sealed class CloudBackgroundSyncService : IDisposable
     }
     private static string MapStage(string stage) => stage.Contains("接続", StringComparison.Ordinal) ? "Checking" : stage.Contains("完了", StringComparison.Ordinal) ? "Completed" : stage.Contains("準備", StringComparison.Ordinal) ? "Preparing" : "Transferring";
     private static CloudSyncJobState ParseState(string state) => Enum.TryParse<CloudSyncJobState>(state, out var parsed) ? parsed : CloudSyncJobState.Checking;
-    public void Dispose() { _shutdown.Cancel(); _timer.Dispose(); _processGate.Dispose(); _shutdown.Dispose(); foreach (var v in _locks.Values) v.Dispose(); }
+    public void Dispose()
+    {
+        if (Interlocked.Exchange(ref _disposeState, 1) != 0) return;
+
+        // Shutdown can reach this service both from AppController.Exit() and again
+        // from App.OnExit().  Cancel/stop only once.  Do not dispose the CTS or
+        // semaphores here: ProcessAsync may still be unwinding and releasing them.
+        try { _timer.Change(Timeout.Infinite, Timeout.Infinite); } catch (ObjectDisposedException) { }
+        try { _shutdown.Cancel(); } catch (ObjectDisposedException) { }
+        try { _timer.Dispose(); } catch (ObjectDisposedException) { }
+        StateChanged = null;
+    }
 }
