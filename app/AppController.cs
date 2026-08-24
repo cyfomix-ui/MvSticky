@@ -116,6 +116,7 @@ public sealed class AppController : IDisposable
     private readonly System.Windows.Threading.DispatcherTimer _stickySaverIdleTimer = new() { Interval = TimeSpan.FromSeconds(1) };
     private readonly System.Windows.Threading.DispatcherTimer _stickySaverFadeTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly Dictionary<Guid, StickySaverNoteState> _stickySaverStates = new();
+    private Queue<StickyNote>? _startupNotesToShow;
 
     private sealed class StickySaverNoteState
     {
@@ -128,6 +129,7 @@ public sealed class AppController : IDisposable
     private bool _saveInProgress;
     private bool _saveAgain;
     private bool _saveErrorShown;
+    private int _externalBackupInProgress;
 
     private const int WhMouseLl = 14;
     private const int WmLButtonDown = 0x0201;
@@ -154,7 +156,6 @@ public sealed class AppController : IDisposable
         System.Windows.Input.InputManager.Current.PreProcessInput += OnGlobalPreProcessInput;
         _stickySaverIdleTimer.Start();
         LoadNotes(createWelcomeNote: !suppressWelcomeNote);
-        PromptForBackupDirectoryIfNeeded();
         InstallDesktopTripleClickHook();
         _cloudBackgroundSync.StartManualOnly();
         _activityLog.Write("Info", "Cloud", "同期サービス開始（手動実行モード）");
@@ -217,36 +218,80 @@ public sealed class AppController : IDisposable
         return new CloudSyncExecutionResult { Retryable = !reconnect, State = reconnect ? "ReconnectRequired" : "RetryWaiting", Message = result.ErrorMessage };
     }
 
-    private void PromptForBackupDirectoryIfNeeded()
+    private bool ConfigureBackupDirectory()
     {
-        if (_settings.BackupEnabled || _settings.BackupPromptSuppressed) return;
-        var result = WpfMessageBox.Show(UiText.T(
-            "付箋データの破損やシステムドライブ障害に備え、別ドライブへのバックアップを推奨します。バックアップ先を設定しますか？",
-            "To protect against note-data corruption or system-drive failure, an external-drive backup is recommended. Configure it now?"),
-            "MvSticky", WpfMessageBoxButton.YesNoCancel, WpfMessageBoxImage.Information);
-        if (result == WpfMessageBoxResult.Yes)
+        using var dialog = new WinFormsFolderBrowserDialog
         {
-            using var dialog = new System.Windows.Forms.FolderBrowserDialog
-            {
-                Description = UiText.T("MvStickyバックアップ先を選択", "Select MvSticky backup directory"),
-                UseDescriptionForTitle = true,
-                ShowNewFolderButton = true
-            };
-            if (dialog.ShowDialog() == System.Windows.Forms.DialogResult.OK)
-            {
-                _settings.BackupDirectory = dialog.SelectedPath;
-                _settings.BackupEnabled = true;
-                var sourceRoot = Path.GetPathRoot(_store.DataDirectory);
-                var backupRoot = Path.GetPathRoot(dialog.SelectedPath);
-                if (string.Equals(sourceRoot, backupRoot, StringComparison.OrdinalIgnoreCase))
-                    WpfMessageBox.Show(UiText.T("同じドライブが選択されています。物理ディスク障害への対策には別ドライブを推奨します。", "The same drive was selected. Choose another drive to protect against physical disk failure."), "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning);
-                _settingsStore.Save(_settings);
-            }
+            Description = UiText.T("MvStickyバックアップ先を選択", "Select MvSticky backup directory"),
+            UseDescriptionForTitle = true,
+            ShowNewFolderButton = true,
+            SelectedPath = _settings.BackupDirectory
+        };
+        if (dialog.ShowDialog() != WinFormsDialogResult.OK) return false;
+
+        _settings.BackupDirectory = dialog.SelectedPath;
+        _settings.BackupEnabled = true;
+        _settings.BackupPromptSuppressed = true;
+        var sourceRoot = Path.GetPathRoot(_store.DataDirectory);
+        var backupRoot = Path.GetPathRoot(dialog.SelectedPath);
+        if (string.Equals(sourceRoot, backupRoot, StringComparison.OrdinalIgnoreCase))
+        {
+            WpfMessageBox.Show(UiText.T(
+                "同じドライブが選択されています。物理ディスク障害への対策には別ドライブを推奨します。",
+                "The same drive was selected. Choose another drive to protect against physical disk failure."),
+                "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning);
         }
-        else if (result == WpfMessageBoxResult.Cancel)
+        _settingsStore.Save(_settings);
+        return true;
+    }
+
+    private async Task RunExternalBackupManuallyAsync()
+    {
+        if ((!_settings.BackupEnabled || string.IsNullOrWhiteSpace(_settings.BackupDirectory)) && !ConfigureBackupDirectory())
+            return;
+
+        if (Interlocked.CompareExchange(ref _externalBackupInProgress, 1, 0) != 0)
         {
-            _settings.BackupPromptSuppressed = true;
+            _trayIcon.ShowBalloonTip(2500, "MvSticky", UiText.T("バックアップは実行中です。", "Backup is already running."), System.Windows.Forms.ToolTipIcon.Info);
+            return;
+        }
+
+        SaveNow();
+        if (_saveDirty)
+        {
+            Interlocked.Exchange(ref _externalBackupInProgress, 0);
+            WpfMessageBox.Show(UiText.T("ローカル保存が完了していないため、バックアップを開始できません。", "Backup cannot start because local saving has not completed."),
+                "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Warning);
+            return;
+        }
+
+        var backupDirectory = _settings.BackupDirectory;
+        var retentionCount = _settings.BackupRetentionCount;
+        var dataDirectory = _store.DataDirectory;
+        var stopwatch = Stopwatch.StartNew();
+        _activityLog.Write("Info", "Backup", "手動バックアップ開始");
+        try
+        {
+            await Task.Run(() => _externalBackupService.Backup(backupDirectory, retentionCount, dataDirectory, createHistory: true));
+            stopwatch.Stop();
+            _settings.LastSuccessfulBackupAt = DateTime.Now;
+            _settings.LastBackupError = string.Empty;
             _settingsStore.Save(_settings);
+            _activityLog.Write("Info", "Backup", "手動バックアップ完了", detail: $"ElapsedMs={stopwatch.ElapsedMilliseconds}");
+            _trayIcon.ShowBalloonTip(3000, "MvSticky", UiText.T("バックアップが完了しました。", "Backup completed."), System.Windows.Forms.ToolTipIcon.Info);
+        }
+        catch (Exception ex)
+        {
+            stopwatch.Stop();
+            _settings.LastBackupError = ex.Message;
+            _settingsStore.Save(_settings);
+            _activityLog.Write("Error", "Backup", "手動バックアップ失敗", detail: $"ElapsedMs={stopwatch.ElapsedMilliseconds}; {ex.Message}");
+            WpfMessageBox.Show(UiText.T("バックアップに失敗しました。\n", "Backup failed.\n") + ex.Message,
+                "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _externalBackupInProgress, 0);
         }
     }
 
@@ -395,9 +440,9 @@ public sealed class AppController : IDisposable
     private static void ApplyDarkWinFormsMenuStyle(WinFormsContextMenuStrip menu)
     {
         UiText.ApplyToToolStrip(menu);
-        menu.BackColor = DrawingColor.FromArgb(24, 24, 28);
-        menu.ForeColor = DrawingColor.WhiteSmoke;
-        menu.Font = new DrawingFont("Yu Gothic UI", 10.2f, DrawingFontStyle.Regular);
+        menu.BackColor = DrawingColor.FromArgb(32, 33, 36);
+        menu.ForeColor = DrawingColor.FromArgb(245, 245, 245);
+        menu.Font = new DrawingFont("Yu Gothic UI", 12f, DrawingFontStyle.Regular);
         menu.ShowImageMargin = false;
         menu.Renderer = new DarkToolStripRenderer();
         AttachRoundedWinFormsMenuRegion(menu);
@@ -410,15 +455,15 @@ public sealed class AppController : IDisposable
 
     private static void StyleDarkToolStripItem(System.Windows.Forms.ToolStripItem item)
     {
-        item.BackColor = DrawingColor.FromArgb(24, 24, 28);
-        item.ForeColor = item.Enabled ? DrawingColor.WhiteSmoke : DrawingColor.FromArgb(160, 160, 166);
-        item.Font = new DrawingFont("Yu Gothic UI", 10.2f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
+        item.BackColor = DrawingColor.FromArgb(32, 33, 36);
+        item.ForeColor = item.Enabled ? DrawingColor.FromArgb(245, 245, 245) : DrawingColor.FromArgb(154, 160, 166);
+        item.Font = new DrawingFont("Yu Gothic UI", 12f, item.Font.Bold ? DrawingFontStyle.Bold : DrawingFontStyle.Regular);
         item.Padding = new System.Windows.Forms.Padding(8, 4, 8, 4);
 
         if (item is System.Windows.Forms.ToolStripMenuItem menuItem)
         {
-            menuItem.DropDown.BackColor = DrawingColor.FromArgb(24, 24, 28);
-            menuItem.DropDown.ForeColor = DrawingColor.WhiteSmoke;
+            menuItem.DropDown.BackColor = DrawingColor.FromArgb(32, 33, 36);
+            menuItem.DropDown.ForeColor = DrawingColor.FromArgb(245, 245, 245);
             menuItem.DropDown.Renderer = new DarkToolStripRenderer();
             AttachRoundedWinFormsMenuRegion(menuItem.DropDown);
             foreach (System.Windows.Forms.ToolStripItem child in menuItem.DropDownItems)
@@ -561,13 +606,13 @@ public sealed class AppController : IDisposable
     private sealed class DarkColorTable : System.Windows.Forms.ProfessionalColorTable
     {
         public override DrawingColor MenuBorder => DrawingColor.FromArgb(78, 82, 96);
-        public override DrawingColor MenuItemBorder => DrawingColor.FromArgb(72, 90, 130);
-        public override DrawingColor MenuItemSelected => DrawingColor.FromArgb(52, 58, 72);
-        public override DrawingColor MenuItemSelectedGradientBegin => DrawingColor.FromArgb(52, 58, 72);
-        public override DrawingColor MenuItemSelectedGradientEnd => DrawingColor.FromArgb(52, 58, 72);
-        public override DrawingColor MenuItemPressedGradientBegin => DrawingColor.FromArgb(42, 46, 58);
-        public override DrawingColor MenuItemPressedGradientEnd => DrawingColor.FromArgb(42, 46, 58);
-        public override DrawingColor ToolStripDropDownBackground => DrawingColor.FromArgb(24, 24, 28);
+        public override DrawingColor MenuItemBorder => DrawingColor.FromArgb(80, 84, 94);
+        public override DrawingColor MenuItemSelected => DrawingColor.FromArgb(60, 70, 88);
+        public override DrawingColor MenuItemSelectedGradientBegin => DrawingColor.FromArgb(60, 70, 88);
+        public override DrawingColor MenuItemSelectedGradientEnd => DrawingColor.FromArgb(60, 70, 88);
+        public override DrawingColor MenuItemPressedGradientBegin => DrawingColor.FromArgb(60, 70, 88);
+        public override DrawingColor MenuItemPressedGradientEnd => DrawingColor.FromArgb(60, 70, 88);
+        public override DrawingColor ToolStripDropDownBackground => DrawingColor.FromArgb(32, 33, 36);
         public override DrawingColor ImageMarginGradientBegin => DrawingColor.FromArgb(24, 24, 28);
         public override DrawingColor ImageMarginGradientMiddle => DrawingColor.FromArgb(24, 24, 28);
         public override DrawingColor ImageMarginGradientEnd => DrawingColor.FromArgb(24, 24, 28);
@@ -594,6 +639,12 @@ public sealed class AppController : IDisposable
 
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(UiText.T("Localフォルダを開く", "Open local folder"), null, (_, _) => Process.Start("explorer.exe", _store.DataDirectory));
+        var backupMenu = new System.Windows.Forms.ToolStripMenuItem(UiText.T("バックアップ", "Backup"));
+        backupMenu.DropDownItems.Add(UiText.T("今すぐバックアップ", "Back up now"), null,
+            (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => _ = RunExternalBackupManuallyAsync()));
+        backupMenu.DropDownItems.Add(UiText.T("保存先を設定", "Choose backup folder"), null,
+            (_, _) => WpfApplication.Current.Dispatcher.Invoke(() => ConfigureBackupDirectory()));
+        menu.Items.Add(backupMenu);
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(UiText.T("付箋検索", "Search notes"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenSearchDialog));
         menu.Items.Add(UiText.T("削除付箋履歴", "Deleted note history"), null, (_, _) => WpfApplication.Current.Dispatcher.Invoke(OpenDeletedNoteHistory));
@@ -682,7 +733,7 @@ public sealed class AppController : IDisposable
             }
         };
 
-        var titleItem = menu.Items.Add("MvSticky");
+        var titleItem = menu.Items.Add(UiText.T("MvSticky デスクトップ操作", "MvSticky Desktop Actions"));
         titleItem.Enabled = false;
         titleItem.Font = new DrawingFont(titleItem.Font, DrawingFontStyle.Bold);
         menu.Items.Add(new WinFormsToolStripSeparator());
@@ -2057,8 +2108,31 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         {
             ApplyMissingDefaults(note);
             _notes.Add(note);
-            ShowNote(note);
         }
+        _startupNotesToShow = new Queue<StickyNote>(loaded);
+        WpfApplication.Current.Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.Background,
+            new Action(ShowNextStartupNote));
+    }
+
+    private void ShowNextStartupNote()
+    {
+        if (_startupNotesToShow is null || _startupNotesToShow.Count == 0 || _isExiting)
+        {
+            _startupNotesToShow = null;
+            return;
+        }
+
+        ShowNote(_startupNotesToShow.Dequeue());
+        if (_startupNotesToShow.Count == 0)
+        {
+            _startupNotesToShow = null;
+            return;
+        }
+
+        WpfApplication.Current.Dispatcher.BeginInvoke(
+            System.Windows.Threading.DispatcherPriority.Background,
+            new Action(ShowNextStartupNote));
     }
 
     private void ToggleDesktopNoteSelection(Guid noteId)
@@ -3452,19 +3526,6 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
                 _saveAgain = false;
                 foreach (var win in _windows.Values) win.FlushToModel();
                 _store.Save(_notes);
-                try
-                {
-                    _externalBackupService.Backup(_settings, _store.DataDirectory, _notes.ToList(), createHistory: true);
-                    if (_settings.BackupEnabled)
-                    {
-                        _settings.LastSuccessfulBackupAt = DateTime.Now;
-                        _settings.LastBackupError = string.Empty;
-                    }
-                }
-                catch (Exception backupEx)
-                {
-                    _settings.LastBackupError = backupEx.Message;
-                }
                 _saveDirty = false;
                 _saveErrorShown = false;
             } while (_saveAgain);

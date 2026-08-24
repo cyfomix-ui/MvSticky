@@ -1099,11 +1099,9 @@ public sealed class NotePaletteWindow : Window
         if (_mobileInboxService is null) return;
         var menu = new ContextMenu
         {
-            Background = WindowBackground,
-            Foreground = MainForeground,
-            BorderBrush = PanelBorder,
             Padding = new Thickness(3)
         };
+        AddMvStickyMenuHeader(menu, UiText.T("MvSticky スマホ付箋操作", "MvSticky Mobile Note Actions"));
         var delete = new MenuItem { Header = UiText.T("ドライブ上から削除", "Delete from Drive") };
         delete.Click += async (_, _) =>
         {
@@ -1215,14 +1213,11 @@ public sealed class NotePaletteWindow : Window
     {
         var menu = new ContextMenu
         {
-            Background = WindowBackground,
-            Foreground = MainForeground,
-            BorderBrush = PanelBorder,
-            FontSize = 13,
             Padding = new Thickness(3),
             PlacementTarget = placementTarget,
             Placement = PlacementMode.MousePoint
         };
+        AddMvStickyMenuHeader(menu, UiText.T("MvSticky 選択付箋整列", "MvSticky Selected Note Layout"));
 
         AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を上端合わせ", "Align selected notes to top"), "AlignTop", _selectedNoteIds.Count >= 2);
         AddSelectedNotesCommandMenuItem(menu, UiText.T("選択付箋を左端合わせ", "Align selected notes to left"), "AlignLeft", _selectedNoteIds.Count >= 2);
@@ -1244,8 +1239,8 @@ public sealed class NotePaletteWindow : Window
         {
             Header = text,
             IsEnabled = enabled,
-            Background = WindowBackground,
-            Foreground = MainForeground,
+            Background = new SolidColorBrush(Color.FromRgb(32, 33, 36)),
+            Foreground = new SolidColorBrush(Color.FromRgb(245, 245, 245)),
             Padding = new Thickness(12, 6, 12, 6)
         };
         item.Click += (_, _) =>
@@ -1260,12 +1255,9 @@ public sealed class NotePaletteWindow : Window
     {
         var menu = new ContextMenu
         {
-            Background = WindowBackground,
-            Foreground = MainForeground,
-            BorderBrush = PanelBorder,
-            FontSize = 13,
             Padding = new Thickness(3)
         };
+        AddMvStickyMenuHeader(menu, UiText.T("MvSticky 付箋パレット操作", "MvSticky Note Palette Actions"));
 
         var show = new MenuItem { Header = UiText.T("この付箋を表示", "Show this note") };
         show.Click += (_, _) =>
@@ -1299,8 +1291,8 @@ public sealed class NotePaletteWindow : Window
         {
             if (obj is MenuItem mi)
             {
-                mi.Background = WindowBackground;
-                mi.Foreground = MainForeground;
+                mi.Background = new SolidColorBrush(Color.FromRgb(32, 33, 36));
+                mi.Foreground = new SolidColorBrush(Color.FromRgb(245, 245, 245));
                 mi.Padding = new Thickness(12, 6, 12, 6);
             }
         }
@@ -1855,6 +1847,7 @@ public sealed class NotePaletteWindow : Window
             PlacementTarget = _mapCanvas,
             Placement = PlacementMode.MousePoint
         };
+        AddMvStickyMenuHeader(menu, UiText.T("MvSticky モニター内付箋操作", "MvSticky Monitor Note Actions"));
 
         AddMonitorMenuItem(menu, UiText.T("モニター内全付箋選択", "Select all notes on monitor"), () => SelectNotes(notesOnScreen.Select(n => n.Id)), notesOnScreen.Count > 0);
         menu.Items.Add(new Separator());
@@ -1880,6 +1873,18 @@ public sealed class NotePaletteWindow : Window
         var item = new MenuItem { Header = text, IsEnabled = enabled };
         item.Click += (_, _) => onClick();
         menu.Items.Add(item);
+    }
+
+    private static void AddMvStickyMenuHeader(ContextMenu menu, string title)
+    {
+        menu.Background = new SolidColorBrush(Color.FromRgb(32, 33, 36));
+        menu.Foreground = new SolidColorBrush(Color.FromRgb(245, 245, 245));
+        menu.BorderBrush = new SolidColorBrush(Color.FromRgb(80, 84, 94));
+        menu.BorderThickness = new Thickness(1);
+        menu.FontFamily = new FontFamily("Yu Gothic UI");
+        menu.FontSize = 16;
+        menu.Items.Add(new MenuItem { Header = title, IsEnabled = false, FontWeight = FontWeights.Bold });
+        menu.Items.Add(new Separator());
     }
 
     private IReadOnlyList<StickyNote> GetNotesOnScreen(ScreenDipRect screen)

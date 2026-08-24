@@ -8,7 +8,22 @@
 
 **MvSticky** is a Windows media-sticky-note application for placing text, images, video, audio and URLs directly on the desktop. It also includes a multi-monitor Note Map, thumbnail mode, multi/region selection, and Google Drive / PWA exchange features.
 
-> Current source version: **v0.7.39**
+> Current source version: **v0.7.44**
+
+### v0.7.44
+
+- Keeps progressive startup expansion while automatically restoring saved WebView2 URL notes after note shells appear
+
+### v0.7.43
+
+- Expands startup note windows progressively at an input-friendly dispatcher priority
+- Defers rich text, attachment cards and context menus, and removes duplicate attachment-card construction
+- Creates WebView2 only when a URL card is clicked instead of creating every browser at startup
+
+### v0.7.42
+
+- Removed the startup backup-folder prompt and detached external/network-drive backup from normal note saves
+- Made external backup an explicit tray-menu action that runs in the background without blocking the UI
 
 ## Highlights
 
@@ -174,6 +189,6 @@ If the repository does not yet contain a license, choose the intended terms and 
 
 ---
 
-MvSticky v0.7.39
+MvSticky v0.7.44
 
 Repository: https://github.com/cyfomix-ui/MvSticky

@@ -33,7 +33,14 @@ public static class BrowserExtensionQuickMenuService
         {
             PlacementTarget = placementTarget,
             Placement = PlacementMode.MousePoint,
-            StaysOpen = false
+            StaysOpen = false,
+            Background = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(32, 33, 36)),
+            Foreground = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(245, 245, 245)),
+            BorderBrush = new System.Windows.Media.SolidColorBrush(System.Windows.Media.Color.FromRgb(80, 84, 94)),
+            BorderThickness = new Thickness(1),
+            FontFamily = new System.Windows.Media.FontFamily("Yu Gothic UI"),
+            FontSize = 16,
+            Padding = new Thickness(2)
         };
 
         var browser = getBrowser();
@@ -42,6 +49,7 @@ public static class BrowserExtensionQuickMenuService
             menu.Items.Add(new MenuItem { Header = UiText.T("ブラウザがまだ作成されていません", "Browser has not been created yet"), IsEnabled = false });
             AddColorSchemeItems(menu, getCurrentUrl, applySchemeAndReload, updateSchemeLabel);
             AddCommonItems(menu, owner, openManager, diagnoseImages, reloadBrokenImages, reloadPage);
+            AddMenuTitle(menu, UiText.T("MvSticky ブラウザ拡張機能", "MvSticky Browser Extensions"));
             menu.IsOpen = true;
             return;
         }
@@ -122,7 +130,14 @@ public static class BrowserExtensionQuickMenuService
 
         AddColorSchemeItems(menu, getCurrentUrl, applySchemeAndReload, updateSchemeLabel);
         AddCommonItems(menu, owner, openManager, diagnoseImages, reloadBrokenImages, reloadPage);
+        AddMenuTitle(menu, UiText.T("MvSticky ブラウザ拡張機能", "MvSticky Browser Extensions"));
         menu.IsOpen = true;
+    }
+
+    private static void AddMenuTitle(ContextMenu menu, string title)
+    {
+        menu.Items.Insert(0, new MenuItem { Header = title, IsEnabled = false, FontWeight = FontWeights.Bold });
+        menu.Items.Insert(1, new Separator());
     }
 
     private static void AddColorSchemeItems(

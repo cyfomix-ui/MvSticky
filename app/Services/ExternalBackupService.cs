@@ -2,9 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Linq;
-using System.Text;
 using System.Text.Json;
-using MvSticky.Models;
 
 namespace MvSticky.Services;
 
@@ -16,17 +14,21 @@ public sealed class ExternalBackupService
         "browser_color_schemes.json", "custom_note_colors.txt", "custom_font_colors.txt", "ocr_settings.json"
     };
 
-    public void Backup(AppSettings settings, string dataDirectory, IReadOnlyCollection<StickyNote> notes, bool createHistory)
+    public void Backup(string backupDirectory, int retentionCount, string dataDirectory, bool createHistory)
     {
-        if (!settings.BackupEnabled || string.IsNullOrWhiteSpace(settings.BackupDirectory)) return;
-        var root = settings.BackupDirectory;
-        var latestDir = Path.Combine(root, "latest");
-        var historyDir = Path.Combine(root, "history");
+        if (string.IsNullOrWhiteSpace(backupDirectory))
+            throw new ArgumentException("バックアップ先が設定されていません。", nameof(backupDirectory));
+
+        var notesSource = Path.Combine(dataDirectory, "notes.json");
+        if (!File.Exists(notesSource))
+            throw new FileNotFoundException("ローカルの notes.json が見つかりません。", notesSource);
+
+        var latestDir = Path.Combine(backupDirectory, "latest");
+        var historyDir = Path.Combine(backupDirectory, "history");
         Directory.CreateDirectory(latestDir);
         Directory.CreateDirectory(historyDir);
 
-        var json = JsonSerializer.Serialize(notes, new JsonSerializerOptions { WriteIndented = true });
-        AtomicWriteValidated(Path.Combine(latestDir, "notes.json"), json);
+        AtomicCopyValidatedJson(notesSource, Path.Combine(latestDir, "notes.json"));
         foreach (var name in AdditionalFiles)
         {
             var source = Path.Combine(dataDirectory, name);
@@ -37,8 +39,8 @@ public sealed class ExternalBackupService
         if (createHistory)
         {
             var stamp = DateTime.Now.ToString("yyyyMMdd_HHmmss");
-            AtomicWriteValidated(Path.Combine(historyDir, $"notes_{stamp}.json"), json);
-            var keep = Math.Max(1, settings.BackupRetentionCount);
+            AtomicCopyValidatedJson(notesSource, Path.Combine(historyDir, $"notes_{stamp}.json"));
+            var keep = Math.Max(1, retentionCount);
             foreach (var old in Directory.EnumerateFiles(historyDir, "notes_*.json").OrderByDescending(File.GetLastWriteTimeUtc).Skip(keep))
             {
                 try { File.Delete(old); } catch { }
@@ -58,15 +60,14 @@ public sealed class ExternalBackupService
         ReplaceOrMove(tmp, destination);
     }
 
-    private static void AtomicWriteValidated(string destination, string json)
+    private static void AtomicCopyValidatedJson(string source, string destination)
     {
         var tmp = destination + ".tmp";
-        using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough))
-        using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
+        using (var input = new FileStream(source, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+        using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough))
         {
-            writer.Write(json);
-            writer.Flush();
-            stream.Flush(true);
+            input.CopyTo(output);
+            output.Flush(true);
         }
         using (JsonDocument.Parse(File.ReadAllBytes(tmp))) { }
         ReplaceOrMove(tmp, destination);

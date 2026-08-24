@@ -1453,10 +1453,12 @@ public sealed class CloudDriveManagerWindow : Window
     {
         var m = new ContextMenu
         {
-            Background = Panel,
-            Foreground = Brushes.White,
-            BorderBrush = Border,
+            Background = new SolidColorBrush(Color.FromRgb(32, 33, 36)),
+            Foreground = new SolidColorBrush(Color.FromRgb(245, 245, 245)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(80, 84, 94)),
             BorderThickness = new Thickness(1),
+            FontFamily = new FontFamily("Yu Gothic UI"),
+            FontSize = 16,
             HasDropShadow = true,
             ItemContainerStyle = CreateDarkMenuItemStyle()
         };
@@ -1472,6 +1474,8 @@ public sealed class CloudDriveManagerWindow : Window
         restoreAll.Click += async (_, _) => await RestoreAllOrphansAsync();
         var del = new MenuItem { Header = UiText.T("ゴミ箱へ移動", "Move to trash") };
         del.Click += async (_, _) => { if (_grid.SelectedItem is CloudDriveManagerRow r) await DisableCloudAsync(r); };
+        m.Items.Add(new MenuItem { Header = UiText.T("MvSticky クラウド付箋管理", "MvSticky Cloud Note Manager"), IsEnabled = false, FontWeight = FontWeights.Bold });
+        m.Items.Add(new Separator());
         m.Items.Add(show);
         m.Items.Add(sync);
         m.Items.Add(force);
@@ -1484,10 +1488,14 @@ public sealed class CloudDriveManagerWindow : Window
 
     private static Style CreateDarkMenuItemStyle()
     {
+        var menuBackground = new SolidColorBrush(Color.FromRgb(32, 33, 36));
+        var menuForeground = new SolidColorBrush(Color.FromRgb(245, 245, 245));
+        var menuSelection = new SolidColorBrush(Color.FromRgb(60, 70, 88));
+        var menuBorder = new SolidColorBrush(Color.FromRgb(80, 84, 94));
         var template = new ControlTemplate(typeof(MenuItem));
         var border = new FrameworkElementFactory(typeof(System.Windows.Controls.Border));
         border.Name = "MenuBorder";
-        border.SetValue(System.Windows.Controls.Border.BackgroundProperty, Panel);
+        border.SetValue(System.Windows.Controls.Border.BackgroundProperty, menuBackground);
         border.SetValue(System.Windows.Controls.Border.BorderBrushProperty, Brushes.Transparent);
         border.SetValue(System.Windows.Controls.Border.BorderThicknessProperty, new Thickness(1));
         border.SetValue(System.Windows.Controls.Border.PaddingProperty, new Thickness(12, 7, 18, 7));
@@ -1501,8 +1509,8 @@ public sealed class CloudDriveManagerWindow : Window
         template.VisualTree = border;
 
         var highlighted = new Trigger { Property = MenuItem.IsHighlightedProperty, Value = true };
-        highlighted.Setters.Add(new Setter(System.Windows.Controls.Border.BackgroundProperty, Selection, "MenuBorder"));
-        highlighted.Setters.Add(new Setter(System.Windows.Controls.Border.BorderBrushProperty, Border, "MenuBorder"));
+        highlighted.Setters.Add(new Setter(System.Windows.Controls.Border.BackgroundProperty, menuSelection, "MenuBorder"));
+        highlighted.Setters.Add(new Setter(System.Windows.Controls.Border.BorderBrushProperty, menuBorder, "MenuBorder"));
         template.Triggers.Add(highlighted);
 
         var disabled = new Trigger { Property = UIElement.IsEnabledProperty, Value = false };
@@ -1511,9 +1519,10 @@ public sealed class CloudDriveManagerWindow : Window
 
         var style = new Style(typeof(MenuItem));
         style.Setters.Add(new Setter(Control.TemplateProperty, template));
-        style.Setters.Add(new Setter(Control.BackgroundProperty, Panel));
-        style.Setters.Add(new Setter(Control.ForegroundProperty, Brushes.White));
-        style.Setters.Add(new Setter(Control.FontSizeProperty, 15d));
+        style.Setters.Add(new Setter(Control.BackgroundProperty, menuBackground));
+        style.Setters.Add(new Setter(Control.ForegroundProperty, menuForeground));
+        style.Setters.Add(new Setter(Control.FontFamilyProperty, new FontFamily("Yu Gothic UI")));
+        style.Setters.Add(new Setter(Control.FontSizeProperty, 16d));
         return style;
     }
 

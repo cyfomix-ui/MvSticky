@@ -98,6 +98,8 @@ public sealed partial class StickyNoteWindow
         var imageItem = new MenuItem { Header = UiText.T("イメージ追加", "Add image") };
         imageItem.Click += (_, _) => AddOverlayImage();
         menu.Items.Add(imageItem);
+        AddWpfMenuTitle(menu, UiText.T("MvSticky 付箋テキスト", "MvSticky Note Text"));
+        TryApplyDarkContextMenuStyle(menu);
         return menu;
     }
 

@@ -1042,6 +1042,7 @@ public sealed partial class StickyNoteWindow
         var delete = new MenuItem { Header = UiText.T("このオブジェクトを削除", "Delete this object") };
         delete.Click += (_, _) => DeleteOverlayItem(item);
         menu.Items.Add(delete);
+        AddWpfMenuTitle(menu, UiText.T("MvSticky オーバーレイ操作", "MvSticky Overlay Actions"));
         TryApplyDarkContextMenuStyle(menu);
         element.ContextMenu = menu;
     }

@@ -446,11 +446,15 @@ public sealed class NewMobileNotesWindow : Window
     {
         var menu = new ContextMenu
         {
-            Background = new SolidColorBrush(Color.FromRgb(30, 33, 40)),
-            Foreground = Brushes.White,
-            BorderBrush = new SolidColorBrush(Color.FromRgb(88, 96, 112)),
+            Background = new SolidColorBrush(Color.FromRgb(32, 33, 36)),
+            Foreground = new SolidColorBrush(Color.FromRgb(245, 245, 245)),
+            BorderBrush = new SolidColorBrush(Color.FromRgb(80, 84, 94)),
+            FontFamily = new FontFamily("Yu Gothic UI"),
+            FontSize = 16,
             Padding = new Thickness(3)
         };
+        menu.Items.Add(new MenuItem { Header = UiText.T("MvSticky スマホ付箋操作", "MvSticky Mobile Note Actions"), IsEnabled = false, FontWeight = FontWeights.Bold });
+        menu.Items.Add(new Separator());
         var delete = new MenuItem { Header = UiText.T("ドライブ上から削除", "Delete from Drive") };
         delete.Click += async (_, _) => await DeleteFromDriveAsync(note);
         menu.Items.Add(delete);

@@ -189,6 +189,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private StickyDisplayCycleMode _displayCycleMode = StickyDisplayCycleMode.Normal;
     private readonly StickyDisplayCycleMode _startupDisplayCycleMode;
     private bool _displayCycleRestoreApplied;
+    private bool _startupContentInitialized;
     private Rect _normalDisplayBounds;
     private BitmapSource? _thumbnailSnapshot;
     private BitmapSource? _thumbnailHoverSnapshot;
@@ -590,11 +591,6 @@ public sealed partial class StickyNoteWindow : WpfWindow
             UndoLimit = -1
         };
         _editor.Text = UnifiedNoteText.Combine(_note.TitleText, _note.Text);
-        if (!_editor.TryLoadFormatting(_note.FormattedTextXamlPackage))
-        {
-            _editor.ApplyTitleDefaults(GetTitleFontSize(), MakeBrush(GetTitleFontColor(), 255));
-        }
-        _editor.ResetUndoHistory();
         _editor.TextChanged += (_, _) =>
         {
             if (_suppressChange || _editor.IsKeyboardFocusWithin && _editor.IsReadOnly) return;
@@ -609,7 +605,12 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         _editor.PreviewKeyDown += OnEditorPreviewKeyDown;
         _editor.PreviewMouseWheel += OnUnifiedEditorPreviewMouseWheel;
-        _editor.ContextMenu = BuildUnifiedEditorContextMenu();
+        _editor.PreviewMouseRightButtonDown += (_, _) =>
+        {
+            // The formatting menu has dozens of controls. Build it only when it is first used,
+            // instead of once for every desktop note during application startup.
+            _editor.ContextMenu ??= BuildUnifiedEditorContextMenu();
+        };
 
         var textHost = new Grid();
         textHost.Children.Add(_viewer);
@@ -738,11 +739,10 @@ public sealed partial class StickyNoteWindow : WpfWindow
         };
         Loaded += (_, _) =>
         {
-            // The note is first constructed at its persisted normal bounds so the body can be
-            // rendered/captured correctly. Restore the persisted display-cycle mode only after
-            // WPF has completed the first layout pass.
-            Dispatcher.BeginInvoke(DispatcherPriority.Loaded, new Action(EnsurePersistedDisplayCycleModeRestored));
-            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(EnsurePersistedDisplayCycleModeRestored));
+            // Rich formatting and media cards are intentionally hydrated after all note shells
+            // have had a chance to appear. ContextIdle keeps input and normal rendering ahead of
+            // image/audio/video/WebView construction.
+            Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(InitializeDeferredStartupContent));
         };
         ContentRendered += (_, _) => EnsurePersistedDisplayCycleModeRestored();
         Closing += (_, _) =>
@@ -784,8 +784,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         ApplyNoteTextStyle();
         UpdateTimestampLabel();
         UpdateAlarmStatusLabel();
-        RenderCards();
-        SetEditMode(true, focusEditor: false);
+        SetEditMode(true, focusEditor: false, renderCards: false);
         ApplyEffectiveNoteOpacity();
         UpdateAlarmButtonVisual();
         _reminderTimer.Start();
@@ -810,6 +809,29 @@ public sealed partial class StickyNoteWindow : WpfWindow
             }
             _pendingMenuDispose.Clear();
         };
+    }
+
+    private void InitializeDeferredStartupContent()
+    {
+        if (_startupContentInitialized) return;
+
+        _suppressChange = true;
+        try
+        {
+            if (!_editor.TryLoadFormatting(_note.FormattedTextXamlPackage))
+            {
+                _editor.ApplyTitleDefaults(GetTitleFontSize(), MakeBrush(GetTitleFontColor(), 255));
+            }
+            _editor.ResetUndoHistory();
+            RenderCards();
+            _startupContentInitialized = true;
+        }
+        finally
+        {
+            _suppressChange = false;
+        }
+
+        EnsurePersistedDisplayCycleModeRestored();
     }
 
     private void OpenReminderSettings()
@@ -3015,7 +3037,7 @@ public void ToggleThumbnailDisplayFromPalette()
 
     private void EnsurePersistedDisplayCycleModeRestored()
     {
-        if (_displayCycleRestoreApplied)
+        if (_displayCycleRestoreApplied || !_startupContentInitialized)
         {
             return;
         }
@@ -5673,10 +5695,10 @@ public void ToggleThumbnailDisplayFromPalette()
         return style;
     }
 
-    private static readonly WpfBrush DarkMenuBackground = new SolidColorBrush(WpfColor.FromRgb(24, 24, 28));
-    private static readonly WpfBrush DarkMenuHoverBackground = new SolidColorBrush(WpfColor.FromRgb(44, 48, 58));
-    private static readonly WpfBrush DarkMenuForeground = new SolidColorBrush(WpfColor.FromRgb(245, 245, 248));
-    private static readonly WpfBrush DarkMenuBorder = new SolidColorBrush(WpfColor.FromRgb(82, 86, 104));
+    private static readonly WpfBrush DarkMenuBackground = new SolidColorBrush(WpfColor.FromRgb(32, 33, 36));
+    private static readonly WpfBrush DarkMenuHoverBackground = new SolidColorBrush(WpfColor.FromRgb(60, 70, 88));
+    private static readonly WpfBrush DarkMenuForeground = new SolidColorBrush(WpfColor.FromRgb(245, 245, 245));
+    private static readonly WpfBrush DarkMenuBorder = new SolidColorBrush(WpfColor.FromRgb(80, 84, 94));
 
     private static void ApplyDarkContextMenuStyle(WpfContextMenu menu)
     {
@@ -5685,10 +5707,18 @@ public void ToggleThumbnailDisplayFromPalette()
         menu.Foreground = DarkMenuForeground;
         menu.BorderBrush = DarkMenuBorder;
         menu.BorderThickness = new Thickness(1);
-        menu.FontSize = 10.5;
+        menu.FontFamily = new System.Windows.Media.FontFamily("Yu Gothic UI");
+        menu.FontSize = 16.0;
         menu.Padding = new Thickness(2, 2, 2, 2);
         ApplyDarkMenuResources(menu.Resources);
         ApplySimpleDarkMenuItems(menu.Items);
+    }
+
+    private static void AddWpfMenuTitle(WpfContextMenu menu, string title)
+    {
+        var titleItem = new WpfMenuItem { Header = title, IsEnabled = false, FontWeight = FontWeights.Bold };
+        menu.Items.Insert(0, titleItem);
+        menu.Items.Insert(1, new Separator());
     }
 
     private static void TryApplyDarkContextMenuStyle(WpfContextMenu menu)
@@ -5751,9 +5781,10 @@ public void ToggleThumbnailDisplayFromPalette()
             {
                 item.Foreground = DarkMenuForeground;
                 item.Background = DarkMenuBackground;
-                item.FontSize = 10.5;
-                item.Padding = new Thickness(8, 3, 8, 3);
-                item.MinHeight = 21;
+                item.FontFamily = new System.Windows.Media.FontFamily("Yu Gothic UI");
+                item.FontSize = 16.0;
+                item.Padding = new Thickness(12, 7, 12, 7);
+                item.MinHeight = 32;
                 ApplyDarkMenuResources(item.Resources);
 
                 // 非カラー項目は本当にアイコン無しに戻す。
@@ -5968,6 +5999,7 @@ public void ToggleThumbnailDisplayFromPalette()
         delete.Click += (_, _) => NoteDeleteRequested?.Invoke(this, EventArgs.Empty);
         menu.Items.Add(delete);
 
+        AddWpfMenuTitle(menu, UiText.T("MvSticky 付箋メニュー", "MvSticky Note Menu"));
         TryApplyDarkContextMenuStyle(menu);
         return menu;
     }
@@ -6762,14 +6794,14 @@ public void ToggleThumbnailDisplayFromPalette()
         _note.Height = size.ModelHeight;
     }
 
-    private void SetEditMode(bool edit, bool focusEditor = true)
+    private void SetEditMode(bool edit, bool focusEditor = true, bool renderCards = true)
     {
         _note.IsEditMode = true;
         _viewer.Visibility = WpfVisibility.Collapsed;
         _editor.Visibility = HasFillMediaBlock() ? WpfVisibility.Collapsed : WpfVisibility.Visible;
         _titleEditor.Visibility = WpfVisibility.Collapsed;
         _titleViewer.Visibility = WpfVisibility.Collapsed;
-        UpdateVisualMode();
+        UpdateVisualMode(renderCards);
         UpdateTimestampLabel();
         if (focusEditor && _editor.Visibility == WpfVisibility.Visible)
         {
@@ -6778,7 +6810,7 @@ public void ToggleThumbnailDisplayFromPalette()
         }
     }
 
-    private void UpdateVisualMode()
+    private void UpdateVisualMode(bool renderCards = true)
     {
         var edit = true;
         var fillMediaMode = HasFillMediaBlock();
@@ -6829,7 +6861,7 @@ public void ToggleThumbnailDisplayFromPalette()
                 : new Thickness(0, 0, 0, 0);
         UpdateCardsScrollerSizing(edit, fillMediaMode);
         UpdateAlarmStatusLabel();
-        RenderCards();
+        if (renderCards) RenderCards();
     }
 
     private bool HasSavedEditPanelSplit()
@@ -9753,6 +9785,7 @@ public void ToggleThumbnailDisplayFromPalette()
         };
         menu.Items.Add(remove);
 
+        AddWpfMenuTitle(menu, UiText.T("MvSticky メディア操作", "MvSticky Media Actions"));
         TryApplyDarkContextMenuStyle(menu);
         return menu;
     }
@@ -10773,7 +10806,9 @@ public void ToggleThumbnailDisplayFromPalette()
         }
         else
         {
-            grid.Children.Add(CreateInlineMessage("WebView2でサムネイル準備中..."));
+            grid.Children.Add(CreateInlineMessage(UiText.T(
+                "WebView2でサムネイル準備中...",
+                "Preparing WebView2 thumbnail...")));
         }
 
         if (block.BrowserRefreshMinutes > 0)
@@ -12072,7 +12107,10 @@ public void ToggleThumbnailDisplayFromPalette()
         var unifiedParts = UnifiedNoteText.Split(_editor.Text);
         _note.TitleText = unifiedParts.Title;
         _note.Text = unifiedParts.Body;
-        _note.FormattedTextXamlPackage = _editor.SaveFormatting();
+        if (_startupContentInitialized)
+        {
+            _note.FormattedTextXamlPackage = _editor.SaveFormatting();
+        }
         if (_displayCycleMode == StickyDisplayCycleMode.Normal && WindowState == WindowState.Normal)
         {
             _normalDisplayBounds = new Rect(Left, Top, Width, Height);
@@ -12106,6 +12144,7 @@ public void ToggleThumbnailDisplayFromPalette()
     }
     public void RefreshFromModel()
     {
+        _startupContentInitialized = true;
         RenderCards();
         RenderOverlayItems();
         _suppressChange = true;
