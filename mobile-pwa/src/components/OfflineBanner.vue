@@ -1,0 +1,1 @@
+<template><div class="offline" role="alert">オフラインです。Google Driveの付箋を取得するにはインターネット接続が必要です。</div></template>

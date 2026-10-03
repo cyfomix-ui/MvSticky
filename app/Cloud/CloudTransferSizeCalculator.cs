@@ -68,6 +68,7 @@ public static class CloudTransferSizeCalculator
                 Id = block.Id,
                 Type = block.Type.ToString(),
                 Source = cloudSource,
+                LinkUrl = block.LinkUrl ?? string.Empty,
                 Title = block.Title ?? string.Empty,
                 BrowserInlineMode = block.BrowserInlineMode,
                 BrowserThumbnailMode = block.BrowserThumbnailMode,

@@ -1,0 +1,4 @@
+# pnpm v11 dependency build policy.
+# Keep strict dependency-build protection enabled and approve only reviewed packages.
+allowBuilds:
+  esbuild: true

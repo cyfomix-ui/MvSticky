@@ -1,0 +1,16 @@
+{
+  "schemaVersion": 3,
+  "packageType": "mvsticky-sample-pack-download",
+  "samplePackId": "mvsticky-demo-music-pack-001",
+  "version": "1.0.0",
+  "releaseTag": "sample-pack-v1.0.0",
+  "title": "Sample",
+  "description": "まずはタップしてみて！音楽と動画サンプル。",
+  "notes": [],
+  "archive": {
+    "fileName": "MvSticky-SamplePack-v1.0.0.mvstickypack",
+    "sizeBytes": 0,
+    "sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+    "browserDownloadUrl": "https://github.com/cyfomix-ui/MvSticky/releases/download/sample-pack-v1.0.0/MvSticky-SamplePack-v1.0.0.mvstickypack"
+  }
+}

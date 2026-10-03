@@ -112,9 +112,12 @@ public sealed partial class StickyNoteWindow
         StartOrToggleStickyMediaPlayback(block, continuous: true, forcePlay: true);
     }
 
-    private void StartOrToggleStickyMediaPlayback(NoteBlock block, bool continuous, bool forcePlay = false)
+    private void StartOrToggleStickyMediaPlayback(NoteBlock block, bool continuous, bool forcePlay = false, bool preserveThumbnailDisplay = false)
     {
-        RestoreNormalDisplayForInlineMediaPlayback();
+        if (!preserveThumbnailDisplay)
+        {
+            RestoreNormalDisplayForInlineMediaPlayback();
+        }
         EnsureStickyPlaybackInitialized();
         if (!IsPlayableBlock(block)) return;
         StopMediaCarouselTimers();

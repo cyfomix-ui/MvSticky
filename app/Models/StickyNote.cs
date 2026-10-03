@@ -24,6 +24,15 @@ public sealed class StickyNote
     public double Top { get; set; } = 120;
     public double Width { get; set; } = 320;
     public double Height { get; set; } = 240;
+    // The last user-selected monitor and position relative to its top-left corner.
+    // These survive a temporary fallback to another monitor.
+    public string HomeScreenDeviceName { get; set; } = string.Empty;
+    public double? HomeOffsetX { get; set; }
+    public double? HomeOffsetY { get; set; }
+    // Legacy positions whose monitor is currently unavailable cannot yet be
+    // associated with a device. Keep the original virtual-desktop coordinates.
+    public double? HomeAbsoluteLeft { get; set; }
+    public double? HomeAbsoluteTop { get; set; }
     public double EditTextAreaHeight { get; set; } = 0;
     public double EditMediaAreaHeight { get; set; } = 0;
     public int MediaCarouselIndex { get; set; } = 0;

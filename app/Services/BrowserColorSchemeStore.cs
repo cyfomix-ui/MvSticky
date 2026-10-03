@@ -1,7 +1,8 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Text.Json;
+using System.Threading.Tasks;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.Wpf;
 
@@ -16,7 +17,7 @@ public enum BrowserColorSchemeMode
 
 public sealed class BrowserColorSchemeSettings
 {
-    public BrowserColorSchemeMode DefaultMode { get; set; } = BrowserColorSchemeMode.Auto;
+    public BrowserColorSchemeMode DefaultMode { get; set; } = BrowserColorSchemeMode.Dark;
     public Dictionary<string, BrowserColorSchemeMode> SiteModes { get; set; } = new(StringComparer.OrdinalIgnoreCase);
 }
 
@@ -107,16 +108,19 @@ public static class BrowserColorSchemeStore
         return host.StartsWith("www.", StringComparison.OrdinalIgnoreCase) ? host[4..] : host;
     }
 
-    public static void Apply(WebView2 browser, string? url)
+    public static async Task ApplyAsync(WebView2 browser, string? url)
     {
         if (browser.CoreWebView2 is null) return;
         var mode = GetEffectiveMode(url);
-        browser.CoreWebView2.Profile.PreferredColorScheme = mode switch
-        {
-            BrowserColorSchemeMode.Dark => CoreWebView2PreferredColorScheme.Dark,
-            BrowserColorSchemeMode.Light => CoreWebView2PreferredColorScheme.Light,
-            _ => CoreWebView2PreferredColorScheme.Auto
-        };
+        // Profiles are shared by all notes. Keep their base scheme automatic and
+        // override the page media feature per WebView so different sites cannot
+        // change each other's appearance (including thumbnail captures).
+        browser.CoreWebView2.Profile.PreferredColorScheme = CoreWebView2PreferredColorScheme.Auto;
+        var features = mode == BrowserColorSchemeMode.Auto
+            ? Array.Empty<object>()
+            : new object[] { new { name = "prefers-color-scheme", value = mode == BrowserColorSchemeMode.Dark ? "dark" : "light" } };
+        await browser.CoreWebView2.CallDevToolsProtocolMethodAsync(
+            "Emulation.setEmulatedMedia", JsonSerializer.Serialize(new { features }));
     }
 
     public static string GetDisplayText(string? url, bool compact = false)

@@ -8,9 +8,42 @@
 
 **MvSticky** is a Windows media-sticky-note application for placing text, images, video, audio and URLs directly on the desktop. It also includes a multi-monitor Note Map, thumbnail mode, multi/region selection, and Google Drive / PWA exchange features.
 
-> Current source version: **v0.7.44**
+> Current source version: **v0.7.68**
 
-### v0.7.44
+### v0.7.61
+
+- PC: Added Dark mode (this site) and Dark mode (default), with On/Off options, to the browser sticky’s top-right ☰ menu. New settings default to On; saved preferences are preserved. Use default setting clears a site override.
+- Changes apply immediately to open browser notes and persist across restarts. Different sites and thumbnail captures no longer interfere with each other’s color scheme. Website support for dark color schemes is required.
+
+### v0.7.60
+
+- PC: MP4 playback from thumbnail mode now uses a borderless hover-style video-only preview with no transport controls. It opens near the cursor and stops/closes when the same sticky is clicked again or another window is activated.
+- Reduced PC idle overhead: per-note reminder and browser-refresh timers now stay stopped when the note has no corresponding scheduled work.
+- Moved reminder, browser-refresh, autosave and Sticky Saver DispatcherTimers to Background priority so normal input and rendering run first.
+- The 1-second Sticky Saver idle watcher now runs only while Sticky Saver is enabled. UI, persistence format and PWA exchange remain compatible.
+
+### v0.7.56
+- Display device-saved PWA media quietly; show progress only for downloads and avoid remote thumbnail requests for hidden pages.
+- Coalesce Drive refreshes, fetch note JSON with a concurrency limit of four, verify uploads in their destination folder, and retain uploaded source media on the device.
+- Unify the add flow around review and Save to device, share audio/video file filters, and show selected filenames and a photo-library option.
+
+### v0.7.55
+- Cache unchanged text and formatting, and move autosave disk operations to a background worker while preserving shutdown saves and recovery.
+- Prevent overlapping browser refresh checks. Preserve the PC/PWA exchange format.
+
+### v0.7.54
+- `Win + Ctrl + X / W` captures keep the note PNG at full resolution while limiting only the compatibility bitmap placed on the Windows clipboard to a 1920px long edge, reducing `Win + V` clipboard-history cost. The original PNG format is also kept on the clipboard.
+- Warms the shared WebView2 environment before note creation and staggers first navigation of browser notes two at a time to reduce renderer/profile/page-load contention.
+- Uses an existing browser thumbnail underneath WebView2 while it initializes, reducing the visible empty-frame period at startup.
+- Caches saved browser-extension profile preparation once per run until extension settings change, avoiding repeated disk reads/checks for every browser note.
+
+### v0.7.53
+- Added global `Win + Ctrl + X` region capture: the image remains on the clipboard while a new image note is created.
+- Added global `Win + Ctrl + W` window capture: the image remains on the clipboard while a new image note is created; detected browser URLs are retained as image links.
+
+- Renamed the desktop action for region-selecting notes to “Select notes by region”.
+- Added “New note from selected window”: hover/click a top-level window to capture it as an image note; supported browsers also attach the current tab URL when the address bar can be resolved.
+
 
 - Keeps progressive startup expansion while automatically restoring saved WebView2 URL notes after note shells appear
 
@@ -34,6 +67,7 @@
 - Multi-monitor **Note Map**
 - Multi-selection with `Ctrl + click` or desktop **Region select**
 - Group move, edge alignment, width/height matching and even distribution
+- Create or add to a group tray from the multi-selection menu. Drag the tray title to move its notes together, or drag a note into its frame to add it.
 - Note search, deleted-note history and position presets
 - PC / PWA exchange through Google Drive appDataFolder
 - Drag new **mobile notes** from the PWA inbox onto the PC desktop
@@ -93,6 +127,8 @@ bin\x64\Release\net8.0-windows\win-x64\publish\
 | `F5` in Note Map | Reacquire and refresh real desktop placement |
 
 Selected notes use an orange outline and can be moved or arranged together (top/left/right/bottom alignment, width/height matching, even distribution).
+
+With two or more notes selected, right-click and choose Group tray (new) or Group tray (add). Select notes with Ctrl+click and choose Remove from group to detach them, even when only one note is selected. Removing the last member also removes the frame; the notes are kept. Ctrl+click, double-click, or right-click a tray title to rename it. Hover over the title and use the wheel to adjust its font size (8–86), or Shift+wheel to cycle its text color. The name, size, and color are saved. Its context menu can remove the frame without deleting notes. Moving a note into the frame adds it; moving it out removes it.
 
 ## Thumbnail mode
 
@@ -189,6 +225,6 @@ If the repository does not yet contain a license, choose the intended terms and 
 
 ---
 
-MvSticky v0.7.44
+MvSticky v0.7.61
 
 Repository: https://github.com/cyfomix-ui/MvSticky

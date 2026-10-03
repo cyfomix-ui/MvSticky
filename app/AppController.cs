@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Collections.ObjectModel;
@@ -10,6 +10,7 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Microsoft.Win32;
 using DrawingBitmap = System.Drawing.Bitmap;
 using DrawingColor = System.Drawing.Color;
 using DrawingFont = System.Drawing.Font;
@@ -43,10 +44,13 @@ using WinFormsScreen = System.Windows.Forms.Screen;
 using WinFormsSystemInformation = System.Windows.Forms.SystemInformation;
 using WinFormsTimer = System.Windows.Forms.Timer;
 using WinFormsToolStripSeparator = System.Windows.Forms.ToolStripSeparator;
+using WinFormsNativeWindow = System.Windows.Forms.NativeWindow;
+using WinFormsCreateParams = System.Windows.Forms.CreateParams;
+using WinFormsMessage = System.Windows.Forms.Message;
 
 namespace MvSticky;
 
-public sealed class AppController : IDisposable
+public sealed partial class AppController : IDisposable
 {
     private const uint GwHwndPrev = 3;
 
@@ -101,6 +105,7 @@ public sealed class AppController : IDisposable
     private bool _isExiting;
     private int _disposeState;
     private IntPtr _mouseHookHandle = IntPtr.Zero;
+    private GlobalHotKeyWindow? _globalHotKeyWindow;
     private LowLevelMouseProc? _mouseProc;
     private int _desktopClickCount;
     private DateTime _lastDesktopClickAt = DateTime.MinValue;
@@ -111,12 +116,15 @@ public sealed class AppController : IDisposable
     private CloudDriveManagerWindow? _cloudDriveManagerWindow;
     private CloudConnectionManagerWindow? _cloudConnectionManagerWindow;
     private Guid? _paletteHoveredNoteId;
-    private readonly System.Windows.Threading.DispatcherTimer _saveDebounceTimer = new() { Interval = TimeSpan.FromMilliseconds(750) };
-    private readonly System.Windows.Threading.DispatcherTimer _periodicSaveTimer = new() { Interval = TimeSpan.FromMinutes(2) };
-    private readonly System.Windows.Threading.DispatcherTimer _stickySaverIdleTimer = new() { Interval = TimeSpan.FromSeconds(1) };
-    private readonly System.Windows.Threading.DispatcherTimer _stickySaverFadeTimer = new() { Interval = TimeSpan.FromMilliseconds(350) };
+    private readonly System.Windows.Threading.DispatcherTimer _saveDebounceTimer = new(System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(750) };
+    private readonly System.Windows.Threading.DispatcherTimer _periodicSaveTimer = new(System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromMinutes(2) };
+    private readonly System.Windows.Threading.DispatcherTimer _stickySaverIdleTimer = new(System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+    private readonly System.Windows.Threading.DispatcherTimer _stickySaverFadeTimer = new(System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromMilliseconds(350) };
     private readonly Dictionary<Guid, StickySaverNoteState> _stickySaverStates = new();
     private Queue<StickyNote>? _startupNotesToShow;
+    private readonly System.Windows.Threading.DispatcherTimer _displayChangeTimer = new(System.Windows.Threading.DispatcherPriority.Background) { Interval = TimeSpan.FromSeconds(1) };
+    private string _displayConfiguration = string.Empty;
+    private bool _reconcilingDisplays;
 
     private sealed class StickySaverNoteState
     {
@@ -125,6 +133,8 @@ public sealed class AppController : IDisposable
         public bool Fading { get; set; }
         public bool Dimmed { get; set; }
     }
+    private Task _backgroundSaveTask = Task.CompletedTask;
+    private long _saveGeneration;
     private bool _saveDirty;
     private bool _saveInProgress;
     private bool _saveAgain;
@@ -134,6 +144,51 @@ public sealed class AppController : IDisposable
     private const int WhMouseLl = 14;
     private const int WmLButtonDown = 0x0201;
     private const int GaRoot = 2;
+    private const int WmHotKey = 0x0312;
+    private const uint ModControl = 0x0002;
+    private const uint ModWin = 0x0008;
+    private const int HotKeyRegionCapture = 0x4D58;
+    private const int HotKeyWindowCapture = 0x4D57;
+
+    private sealed class GlobalHotKeyWindow : WinFormsNativeWindow, IDisposable
+    {
+        private readonly Action<int> _onHotKey;
+
+        public GlobalHotKeyWindow(Action<int> onHotKey)
+        {
+            _onHotKey = onHotKey;
+            CreateHandle(new WinFormsCreateParams());
+        }
+
+        public bool Register(int id, uint modifiers, uint key) => RegisterHotKey(Handle, id, modifiers, key);
+
+        protected override void WndProc(ref WinFormsMessage m)
+        {
+            if (m.Msg == WmHotKey)
+            {
+                _onHotKey(m.WParam.ToInt32());
+            }
+            base.WndProc(ref m);
+        }
+
+        public void Dispose()
+        {
+            if (Handle != IntPtr.Zero)
+            {
+                UnregisterHotKey(Handle, HotKeyRegionCapture);
+                UnregisterHotKey(Handle, HotKeyWindowCapture);
+                DestroyHandle();
+            }
+        }
+    }
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool RegisterHotKey(IntPtr hWnd, int id, uint fsModifiers, uint vk);
+
+    [DllImport("user32.dll", SetLastError = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool UnregisterHotKey(IntPtr hWnd, int id);
 
     private enum DeleteNoteChoice
     {
@@ -148,15 +203,27 @@ public sealed class AppController : IDisposable
         _cloudBackgroundSync.StateChanged += OnCloudSyncStateChanged;
         _settings = _settingsStore.Load();
         _trayIcon = CreateTrayIcon();
-        _saveDebounceTimer.Tick += (_, _) => { _saveDebounceTimer.Stop(); SaveNow(); };
-        _periodicSaveTimer.Tick += (_, _) => { if (_saveDirty) SaveNow(); };
+        _saveDebounceTimer.Tick += async (_, _) => { _saveDebounceTimer.Stop(); await SaveInBackgroundAsync(); };
+        _periodicSaveTimer.Tick += async (_, _) => { if (_saveDirty) await SaveInBackgroundAsync(); };
         _periodicSaveTimer.Start();
         _stickySaverIdleTimer.Tick += (_, _) => CheckStickySaverIdle();
         _stickySaverFadeTimer.Tick += (_, _) => AdvanceStickySaverFade();
         System.Windows.Input.InputManager.Current.PreProcessInput += OnGlobalPreProcessInput;
-        _stickySaverIdleTimer.Start();
+        if (_settings.StickySaverEnabled) _stickySaverIdleTimer.Start();
+        _displayConfiguration = GetDisplayConfiguration();
+        _displayChangeTimer.Tick += (_, _) => { _displayChangeTimer.Stop(); ReconcileNoteDisplays(); };
+        SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
+
+        // Start the shared WebView2 environment before note windows are created. Browser notes
+        // can then reuse the already-starting profile instead of making the first visible card
+        // pay the whole environment startup cost. Do not await here: desktop notes still appear
+        // immediately while WebView2 warms in parallel.
+        _ = WebView2EnvironmentService.GetEnvironmentAsync();
+
         LoadNotes(createWelcomeNote: !suppressWelcomeNote);
+        LoadGroupTrays();
         InstallDesktopTripleClickHook();
+        InstallGlobalCaptureHotKeys();
         _cloudBackgroundSync.StartManualOnly();
         _activityLog.Write("Info", "Cloud", "同期サービス開始（手動実行モード）");
     }
@@ -390,6 +457,98 @@ public sealed class AppController : IDisposable
             scaleY = dpi.DpiScaleY <= 0 ? 1.0 : dpi.DpiScaleY;
         }
         return new WpfPoint(x / scaleX, y / scaleY);
+    }
+
+    private static string GetDisplayConfiguration() => string.Join("|", WinFormsScreen.AllScreens
+        .OrderBy(s => s.DeviceName, StringComparer.OrdinalIgnoreCase)
+        .Select(s => $"{s.DeviceName}:{s.Bounds.Left},{s.Bounds.Top},{s.Bounds.Width},{s.Bounds.Height}"));
+
+    private static WpfRect GetScreenBoundsInDips(WinFormsScreen screen)
+    {
+        var topLeft = ScreenPixelsToDips(screen.Bounds.Left, screen.Bounds.Top);
+        var bottomRight = ScreenPixelsToDips(screen.Bounds.Right, screen.Bounds.Bottom);
+        return new WpfRect(topLeft, bottomRight);
+    }
+
+    private static WinFormsScreen? FindNoteScreen(double left, double top, double width, double height)
+    {
+        var center = new WpfPoint(left + width / 2, top + height / 2);
+        return WinFormsScreen.AllScreens.FirstOrDefault(screen => GetScreenBoundsInDips(screen).Contains(center));
+    }
+
+    private void CaptureNoteHome(StickyNote note)
+    {
+        if (_reconcilingDisplays || _displayChangeTimer.IsEnabled) return;
+        if (GetDisplayConfiguration() != _displayConfiguration)
+        {
+            _displayChangeTimer.Stop();
+            _displayChangeTimer.Start();
+            return;
+        }
+        var screen = FindNoteScreen(note.Left, note.Top, note.Width, note.Height);
+        if (screen is null) return;
+        var bounds = GetScreenBoundsInDips(screen);
+        note.HomeScreenDeviceName = screen.DeviceName;
+        note.HomeOffsetX = note.Left - bounds.Left;
+        note.HomeOffsetY = note.Top - bounds.Top;
+        note.HomeAbsoluteLeft = null;
+        note.HomeAbsoluteTop = null;
+    }
+
+    private void OnDisplaySettingsChanged(object? sender, EventArgs e)
+    {
+        WpfApplication.Current?.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (_isExiting) return;
+            _displayChangeTimer.Stop();
+            _displayChangeTimer.Start();
+        }));
+    }
+
+    private void ReconcileNoteDisplays()
+    {
+        _reconcilingDisplays = true;
+        try
+        {
+            foreach (var note in _notes)
+            {
+                if (string.IsNullOrEmpty(note.HomeScreenDeviceName) && note.HomeAbsoluteLeft.HasValue && note.HomeAbsoluteTop.HasValue)
+                {
+                    if (FindNoteScreen(note.HomeAbsoluteLeft.Value, note.HomeAbsoluteTop.Value, note.Width, note.Height) is not null)
+                    {
+                        note.Left = note.HomeAbsoluteLeft.Value;
+                        note.Top = note.HomeAbsoluteTop.Value;
+                        if (_windows.TryGetValue(note.Id, out var recoveredWindow))
+                            recoveredWindow.ApplyArrangedNormalBounds(note.Left, note.Top, note.Width, note.Height);
+                    }
+                    continue;
+                }
+                if (string.IsNullOrEmpty(note.HomeScreenDeviceName) || !note.HomeOffsetX.HasValue || !note.HomeOffsetY.HasValue)
+                    continue;
+                var screen = WinFormsScreen.AllScreens.FirstOrDefault(s => string.Equals(s.DeviceName, note.HomeScreenDeviceName, StringComparison.OrdinalIgnoreCase));
+                var position = screen is null
+                    ? GetFallbackNotePosition(note.Left, note.Top, note.Width, note.Height)
+                    : new WpfPoint(GetScreenBoundsInDips(screen).Left + note.HomeOffsetX.Value, GetScreenBoundsInDips(screen).Top + note.HomeOffsetY.Value);
+                if (Math.Abs(note.Left - position.X) < 0.5 && Math.Abs(note.Top - position.Y) < 0.5) continue;
+                note.Left = position.X;
+                note.Top = position.Y;
+                if (_windows.TryGetValue(note.Id, out var window))
+                    window.ApplyArrangedNormalBounds(note.Left, note.Top, note.Width, note.Height);
+            }
+            _displayConfiguration = GetDisplayConfiguration();
+            RequestSave();
+        }
+        finally { _reconcilingDisplays = false; }
+    }
+
+    private static WpfPoint GetFallbackNotePosition(double left, double top, double width, double height)
+    {
+        if (FindNoteScreen(left, top, width, height) is not null) return new WpfPoint(left, top);
+        var primary = WinFormsScreen.PrimaryScreen ?? WinFormsScreen.AllScreens.First();
+        var bounds = GetScreenBoundsInDips(primary);
+        return new WpfPoint(
+            Math.Clamp(left, bounds.Left + 20, Math.Max(bounds.Left + 20, bounds.Right - width - 20)),
+            Math.Clamp(top, bounds.Top + 20, Math.Max(bounds.Top + 20, bounds.Bottom - height - 20)));
     }
 
     private static WpfPoint ClampToVirtualDesktop(double left, double top, double width, double height)
@@ -752,11 +911,15 @@ public sealed class AppController : IDisposable
         });
         menu.Items.Add(UiText.T("矩形指定で新規付箋", "New note from selected region"), null, (_, _) =>
         {
-            WpfApplication.Current.Dispatcher.Invoke(() => CreateWindowCaptureNote(screenX, screenY));
+            WpfApplication.Current.Dispatcher.BeginInvoke(new Action(() => CreateWindowCaptureNote(screenX, screenY)));
+        });
+        menu.Items.Add(UiText.T("ウィンド指定で新規付箋", "New note from selected window"), null, (_, _) =>
+        {
+            WpfApplication.Current.Dispatcher.BeginInvoke(new Action(() => CreateSelectedWindowCaptureNote(screenX, screenY)));
         });
 
         menu.Items.Add(new WinFormsToolStripSeparator());
-        menu.Items.Add(UiText.T("矩  形  選  択", "Select notes by region"), null, (_, _) =>
+        menu.Items.Add(UiText.T("付箋を矩形で選択", "Select notes by region"), null, (_, _) =>
         {
             WpfApplication.Current.Dispatcher.BeginInvoke(SelectDesktopNotesByRegion);
         });
@@ -829,7 +992,7 @@ public sealed class AppController : IDisposable
     }
 
 
-    private void CreateWindowCaptureNote(int screenX, int screenY)
+    private void CreateWindowCaptureNote(int screenX, int screenY, bool copyToClipboard = false)
     {
         using var selector = new ScreenRegionSelectorForm();
         if (selector.ShowDialog() != System.Windows.Forms.DialogResult.OK || selector.SelectedRegion.Width < 2 || selector.SelectedRegion.Height < 2) return;
@@ -840,12 +1003,162 @@ public sealed class AppController : IDisposable
         Directory.CreateDirectory(folder);
         var path = Path.Combine(folder, $"Window-{DateTime.Now:yyyyMMdd-HHmmss}.png");
         bitmap.Save(path, System.Drawing.Imaging.ImageFormat.Png);
+        if (copyToClipboard)
+        {
+            TrySetPngFileToClipboard(path);
+        }
         var dip = ScreenPixelsToDips(screenX, screenY);
         var note = CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
         note.Blocks.Add(CreateQuickMediaBlock(path, path, fill: true));
         note.UpdatedAt = DateTime.Now;
         if (_windows.TryGetValue(note.Id, out var window)) window.RefreshFromModel();
         Save();
+    }
+
+    private void CreateSelectedWindowCaptureNote(int screenX, int screenY, bool copyToClipboard = false)
+    {
+        using var picker = new WindowPickerForm();
+        if (picker.ShowDialog() != System.Windows.Forms.DialogResult.OK ||
+            picker.SelectedHwnd == IntPtr.Zero ||
+            picker.SelectedBounds.Width < 2 || picker.SelectedBounds.Height < 2)
+        {
+            return;
+        }
+
+        // The picker overlay is already closed here, so screen fallback capture does not include it.
+        var folder = Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData),
+            "MvSticky",
+            "NoteCaptures");
+        Directory.CreateDirectory(folder);
+        var path = Path.Combine(folder, $"Window-{DateTime.Now:yyyyMMdd-HHmmss}.png");
+        if (!NativeWindowCaptureService.TrySavePng(picker.SelectedHwnd, picker.SelectedBounds, path))
+        {
+            WpfMessageBox.Show(
+                UiText.T("選択したウィンドの画像を取得できませんでした。", "Could not capture the selected window."),
+                "MvSticky",
+                WpfMessageBoxButton.OK,
+                WpfMessageBoxImage.Warning);
+            return;
+        }
+
+        if (copyToClipboard)
+        {
+            TrySetPngFileToClipboard(path);
+        }
+
+        BrowserWindowUrlResolver.TryGetCurrentUrl(picker.SelectedHwnd, out var linkUrl);
+
+        var dip = ScreenPixelsToDips(screenX, screenY);
+        var note = CreateNoteAt(dip.X, dip.Y, startInEditMode: false);
+        var block = CreateQuickMediaBlock(path, path, fill: true);
+        if (!string.IsNullOrWhiteSpace(linkUrl))
+        {
+            block.LinkUrl = linkUrl;
+        }
+        if (!string.IsNullOrWhiteSpace(picker.SelectedTitle))
+        {
+            block.Title = picker.SelectedTitle;
+            if (string.IsNullOrWhiteSpace(note.TitleText))
+            {
+                note.TitleText = picker.SelectedTitle;
+            }
+        }
+        note.Blocks.Add(block);
+        note.UpdatedAt = DateTime.Now;
+        if (_windows.TryGetValue(note.Id, out var window))
+        {
+            window.RefreshFromModel();
+        }
+        Save();
+    }
+
+    private void InstallGlobalCaptureHotKeys()
+    {
+        try
+        {
+            _globalHotKeyWindow = new GlobalHotKeyWindow(HandleGlobalHotKey);
+            var regionOk = _globalHotKeyWindow.Register(HotKeyRegionCapture, ModWin | ModControl, (uint)System.Windows.Forms.Keys.X);
+            var windowOk = _globalHotKeyWindow.Register(HotKeyWindowCapture, ModWin | ModControl, (uint)System.Windows.Forms.Keys.W);
+            if (!regionOk || !windowOk)
+            {
+                _activityLog.Write("Warning", "HotKey", $"グローバルホットキー登録: Win+Ctrl+X={regionOk}, Win+Ctrl+W={windowOk}");
+            }
+        }
+        catch (Exception ex)
+        {
+            _activityLog.Write("Warning", "HotKey", "グローバルホットキー登録失敗: " + ex.Message);
+            _globalHotKeyWindow?.Dispose();
+            _globalHotKeyWindow = null;
+        }
+    }
+
+    private void HandleGlobalHotKey(int id)
+    {
+        if (_isExiting) return;
+        var cursor = System.Windows.Forms.Cursor.Position;
+        WpfApplication.Current.Dispatcher.BeginInvoke(new Action(() =>
+        {
+            if (id == HotKeyRegionCapture)
+            {
+                CreateWindowCaptureNote(cursor.X, cursor.Y, copyToClipboard: true);
+            }
+            else if (id == HotKeyWindowCapture)
+            {
+                CreateSelectedWindowCaptureNote(cursor.X, cursor.Y, copyToClipboard: true);
+            }
+        }));
+    }
+
+    private const int ClipboardBitmapMaxLongEdge = 1920;
+
+    private static bool TrySetPngFileToClipboard(string path)
+    {
+        try
+        {
+            var pngBytes = File.ReadAllBytes(path);
+            var original = NoteWindowCaptureService.TryCreateBitmapSource(pngBytes);
+            if (original is null) return false;
+
+            // Clipboard.SetImage publishes a full-size DIB/bitmap. A 4K capture can therefore
+            // expand to tens of MB and makes Win+V clipboard-history thumbnail generation very
+            // expensive. Keep the note's PNG at original resolution, publish the original PNG as
+            // compressed clipboard data, and bound only the compatibility bitmap used by apps
+            // that paste DataFormats.Bitmap.
+            var clipboardBitmap = CreateClipboardBitmap(original, ClipboardBitmapMaxLongEdge);
+            var data = new System.Windows.DataObject();
+            data.SetData(System.Windows.DataFormats.Bitmap, clipboardBitmap);
+
+            var pngStream = new MemoryStream(pngBytes, writable: false);
+            data.SetData("PNG", pngStream);
+            System.Windows.Clipboard.SetDataObject(data, copy: true);
+            return true;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
+    private static System.Windows.Media.Imaging.BitmapSource CreateClipboardBitmap(
+        System.Windows.Media.Imaging.BitmapSource source,
+        int maxLongEdge)
+    {
+        var width = Math.Max(1, source.PixelWidth);
+        var height = Math.Max(1, source.PixelHeight);
+        var longEdge = Math.Max(width, height);
+        if (longEdge <= maxLongEdge)
+        {
+            if (source.CanFreeze && !source.IsFrozen) source.Freeze();
+            return source;
+        }
+
+        var scale = maxLongEdge / (double)longEdge;
+        var transformed = new System.Windows.Media.Imaging.TransformedBitmap(
+            source,
+            new System.Windows.Media.ScaleTransform(scale, scale));
+        transformed.Freeze();
+        return transformed;
     }
 
     private void SelectDesktopNotesByRegion()
@@ -1203,6 +1516,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         note.Top = top;
         note.Width = width;
         note.Height = height;
+        CaptureNoteHome(note);
 
         if (!applyToWindow)
         {
@@ -1409,11 +1723,14 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
 
         if (!_settings.StickySaverEnabled)
         {
+            _stickySaverIdleTimer.Stop();
+            _stickySaverFadeTimer.Stop();
             RestoreStickySaverVisibility(resetIdleTimer: false);
             return;
         }
 
         ResetAllStickySaverStates(restoreVisibility: true);
+        if (!_stickySaverIdleTimer.IsEnabled) _stickySaverIdleTimer.Start();
     }
 
     private StickySaverNoteState GetStickySaverState(Guid noteId)
@@ -1648,6 +1965,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
                 note.Height = Math.Max(120, cellHeight - 14);
                 note.Left = topLeft.X + column * cellWidth + 7;
                 note.Top = topLeft.Y + row * cellHeight + 7;
+                CaptureNoteHome(note);
                 ShowNote(note);
                 if (_windows.TryGetValue(note.Id, out var window))
                 {
@@ -1830,6 +2148,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
             {
                 var note = _notes.FirstOrDefault(n => n.Id == saved.Id); if (note is null) continue;
                 note.Left = saved.Left; note.Top = saved.Top; note.Width = saved.Width; note.Height = saved.Height;
+                CaptureNoteHome(note);
                 if (saved.IsVisible) ShowNote(note); else if (_windows.TryGetValue(note.Id, out var hidden)) hidden.Hide();
                 if (_windows.TryGetValue(note.Id, out var window)) { window.Left = note.Left; window.Top = note.Top; window.Width = note.Width; window.Height = note.Height; }
             }
@@ -1876,6 +2195,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
 
             note.Left = x;
             note.Top = y;
+            CaptureNoteHome(note);
 
             ShowNote(note);
 
@@ -2127,6 +2447,11 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         if (_startupNotesToShow.Count == 0)
         {
             _startupNotesToShow = null;
+            // WPF can relocate windows while creating many notes. Reapply saved monitor
+            // positions after the startup layout has settled.
+            _displayChangeTimer.Stop();
+            _displayChangeTimer.Start();
+            RefreshGroupTrays();
             return;
         }
 
@@ -2238,6 +2563,8 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
             if (_windows.TryGetValue(id, out var window))
             {
                 window.FlushToModel();
+                var selectedNote = _notes.FirstOrDefault(n => n.Id == id);
+                if (selectedNote is not null) CaptureNoteHome(selectedNote);
             }
         }
 
@@ -2248,6 +2575,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
 
     private void ExecuteDesktopSelectedNotesCommand(string command)
     {
+        if (TryExecuteGroupTrayCommand(command)) return;
         // Preserve the current Ctrl/region multi-selection while executing an arrange command.
         // Resetting per-window interaction state here can cancel the context-menu selection
         // gesture before the command is applied.  Region-selection cleanup is intentionally
@@ -2335,6 +2663,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
 
         foreach (var note in selected)
         {
+            CaptureNoteHome(note);
             if (_windows.TryGetValue(note.Id, out var window))
             {
                 window.ApplyArrangedNormalBounds(note.Left, note.Top, note.Width, note.Height);
@@ -2439,6 +2768,33 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
             return;
         }
 
+        if (string.IsNullOrEmpty(note.HomeScreenDeviceName) || !note.HomeOffsetX.HasValue || !note.HomeOffsetY.HasValue)
+        {
+            if (!note.HomeAbsoluteLeft.HasValue && FindNoteScreen(note.Left, note.Top, note.Width, note.Height) is null)
+            {
+                note.HomeAbsoluteLeft = note.Left;
+                note.HomeAbsoluteTop = note.Top;
+            }
+            else if (!note.HomeAbsoluteLeft.HasValue)
+            {
+                CaptureNoteHome(note);
+            }
+        }
+        var homeScreen = WinFormsScreen.AllScreens.FirstOrDefault(s => string.Equals(s.DeviceName, note.HomeScreenDeviceName, StringComparison.OrdinalIgnoreCase));
+        if (homeScreen is not null && note.HomeOffsetX.HasValue && note.HomeOffsetY.HasValue)
+        {
+            var bounds = GetScreenBoundsInDips(homeScreen);
+            note.Left = bounds.Left + note.HomeOffsetX.Value;
+            note.Top = bounds.Top + note.HomeOffsetY.Value;
+        }
+        else
+        {
+            var desiredLeft = note.HomeAbsoluteLeft ?? note.Left;
+            var desiredTop = note.HomeAbsoluteTop ?? note.Top;
+            var fallback = GetFallbackNotePosition(desiredLeft, desiredTop, note.Width, note.Height);
+            note.Left = fallback.X;
+            note.Top = fallback.Y;
+        }
         var window = new StickyNoteWindow(note);
         window.NoteChanged += (_, _) => RequestSave();
         window.NoteDeleteRequested += (_, _) => DeleteNote(note.Id);
@@ -2460,13 +2816,18 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         window.DesktopSelectionToggleRequested += (_, _) => ToggleDesktopNoteSelection(note.Id);
         window.DesktopSelectionClearRequested += (_, _) => ClearDesktopNoteSelection();
         window.DesktopGroupDragStarted += (_, _) => BeginDesktopGroupDrag(note.Id);
-        window.DesktopGroupDragCompleted += (_, _) => EndDesktopGroupDrag(note.Id);
+        window.DesktopGroupDragStarted += (_, _) => BeginTrayNoteDrag(note.Id);
+        window.DesktopGroupDragCompleted += (_, _) => { EndDesktopGroupDrag(note.Id); window.FlushToModel(); CaptureNoteHome(note); CompleteTrayNoteDrag(note.Id); RequestSave(); };
         window.SelectedNotesCountProvider = () => _desktopSelectedNoteIds.Count;
         window.SelectedNotesCommandRequested += command => ExecuteDesktopSelectedNotesCommand(command);
-        window.LocationChanged += (_, _) => HandleDesktopGroupDragLocationChanged(note.Id);
+        window.SelectedNotesGroupTraysProvider = GetGroupTrayMenuEntries;
+        window.LocationChanged += (_, _) => { HandleDesktopGroupDragLocationChanged(note.Id); ScheduleGroupTrayRefresh(); };
+        window.SizeChanged += (_, _) => ScheduleGroupTrayRefresh();
+        window.IsVisibleChanged += (_, _) => ScheduleGroupTrayRefresh();
         window.Closed += (_, _) =>
         {
             _windows.Remove(note.Id);
+            ScheduleGroupTrayRefresh();
             _stickySaverStates.Remove(note.Id);
             _desktopSelectedNoteIds.Remove(note.Id);
             if (_desktopPrimarySelectedNoteId == note.Id)
@@ -2484,9 +2845,13 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
         saverState.Opacity = 1.0;
         saverState.Fading = false;
         saverState.Dimmed = false;
-        window.Show();
+        var wasReconciling = _reconcilingDisplays;
+        _reconcilingDisplays = true;
+        try { window.Show(); }
+        finally { _reconcilingDisplays = wasReconciling; }
         window.SetStickySaverVisualLevel(1.0);
         window.PlaceBehindNormalWindows();
+        ScheduleGroupTrayRefresh();
     }
 
     private void OpenCloudConnectionManager()
@@ -2638,6 +3003,7 @@ private void ToggleThumbnailDisplayFromPalette(Guid noteId)
             note.Blocks.Add(new NoteBlock
             {
                 Id = block.Id == Guid.Empty ? Guid.NewGuid() : block.Id, Type = type, Source = source, OriginalSource = source,
+                LinkUrl = block.LinkUrl ?? string.Empty,
                 Title = block.Title ?? string.Empty, BrowserInlineMode = block.BrowserInlineMode, BrowserThumbnailMode = block.BrowserThumbnailMode,
                 MediaWidth = block.MediaWidth, MediaHeight = block.MediaHeight, MediaFillNote = block.MediaFillNote
             });
@@ -3196,6 +3562,7 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
         Type = source.Type,
         Source = source.Source,
         OriginalSource = source.OriginalSource,
+        LinkUrl = source.LinkUrl,
         Title = source.Title,
         BrowserThumbnailPath = source.BrowserThumbnailPath,
         BrowserLastRefreshAt = source.BrowserLastRefreshAt,
@@ -3514,11 +3881,54 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
         SaveNow();
     }
 
+    private async Task SaveInBackgroundAsync()
+    {
+        if (!_saveDirty || _store.IsSavingBlocked || _isExiting || Volatile.Read(ref _disposeState) != 0) return;
+        if (!_backgroundSaveTask.IsCompleted)
+        {
+            // Keep at most one writer and coalesce edits made while it is busy.
+            _saveDebounceTimer.Stop();
+            _saveDebounceTimer.Start();
+            return;
+        }
+        var generation = ++_saveGeneration;
+        try
+        {
+            foreach (var win in _windows.Values) win.FlushToModel();
+            var snapshot = _store.CreateSnapshot(_notes);
+            _saveDirty = false;
+            _backgroundSaveTask = Task.Run(() => _store.SaveSnapshot(snapshot));
+            await _backgroundSaveTask;
+            if (generation == _saveGeneration) _saveErrorShown = false;
+        }
+        catch (Exception ex)
+        {
+            // A newer explicit save may already have retried this failed snapshot.
+            if (generation != _saveGeneration) return;
+            _saveDirty = true;
+            ShowSaveError(ex);
+        }
+    }
+
+    private void ShowSaveError(Exception ex)
+    {
+        if (_saveErrorShown) return;
+        _saveErrorShown = true;
+        WpfMessageBox.Show(UiText.T("付箋データの保存に失敗しました。\n", "Failed to save note data.\n") + ex.Message,
+            "MvSticky", WpfMessageBoxButton.OK, WpfMessageBoxImage.Error);
+    }
+
     private void SaveNow()
     {
         if (_store.IsSavingBlocked) return;
         if (_saveInProgress) { _saveAgain = true; return; }
         _saveInProgress = true;
+        ++_saveGeneration;
+        _saveDebounceTimer.Stop();
+        // Shutdown and explicit saves are barriers: an older autosave cannot overwrite them.
+        // The worker never waits for the Dispatcher, so this wait cannot deadlock the UI.
+        try { _backgroundSaveTask.GetAwaiter().GetResult(); }
+        catch { /* Retry the latest state below using the normal error path. */ }
         try
         {
             do
@@ -3556,8 +3966,13 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
         _noteMiniPreviewWindow?.Close();
         _cloudDriveManagerWindow?.Close();
         _cloudConnectionManagerWindow?.Close();
+        _globalHotKeyWindow?.Dispose();
+        _globalHotKeyWindow = null;
         UninstallDesktopTripleClickHook();
         _saveDebounceTimer.Stop();
+        CloseGroupTrayWindows();
+        _displayChangeTimer.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _periodicSaveTimer.Stop();
         _stickySaverIdleTimer.Stop();
         _stickySaverFadeTimer.Stop();
@@ -3584,8 +3999,13 @@ private static string InferMobileDeviceName(CloudNoteDocument document)
         _noteMiniPreviewWindow?.Close();
         _cloudDriveManagerWindow?.Close();
         _cloudConnectionManagerWindow?.Close();
+        _globalHotKeyWindow?.Dispose();
+        _globalHotKeyWindow = null;
         UninstallDesktopTripleClickHook();
         _saveDebounceTimer.Stop();
+        CloseGroupTrayWindows();
+        _displayChangeTimer.Stop();
+        SystemEvents.DisplaySettingsChanged -= OnDisplaySettingsChanged;
         _periodicSaveTimer.Stop();
         _stickySaverIdleTimer.Stop();
         _stickySaverFadeTimer.Stop();

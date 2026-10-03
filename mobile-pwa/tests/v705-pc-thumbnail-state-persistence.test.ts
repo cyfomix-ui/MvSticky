@@ -1,0 +1,9 @@
+import { expectReleaseVersionsAligned } from './releaseVersionContract'
+import{describe,it,expect}from'vitest';import{readFileSync}from'node:fs';import{resolve}from'node:path';import pkg from '../package.json';
+const read=(p:string)=>readFileSync(resolve(process.cwd(),p),'utf8');
+describe('v0.7.05 PC thumbnail display state persistence',()=>{
+ it('persists the display cycle mode separately from normal note bounds',()=>{const m=read('../app/Models/StickyNote.cs'),w=read('../app/Windows/StickyNoteWindow.cs');expect(m).toContain('public string DisplayCycleMode { get; set; } = "Normal";');expect(w).toContain('_note.DisplayCycleMode = _displayCycleMode.ToString();');expect(w).toContain('_note.Width = _normalDisplayBounds.Width;');expect(w).toContain('_note.Height = _normalDisplayBounds.Height;')});
+ it('restores thumbnail mode after the first WPF layout and recaptures the note instead of persisting bitmap data',()=>{const w=read('../app/Windows/StickyNoteWindow.cs');expect(w).toContain('Dispatcher.BeginInvoke(DispatcherPriority.ContextIdle, new Action(InitializeDeferredStartupContent))');expect(w).toContain('ContentRendered += (_, _) => EnsurePersistedDisplayCycleModeRestored();');expect(w).toContain('CaptureThumbnailBodySnapshot()');expect(w).toContain('ApplyTransientWindowBounds(_normalDisplayBounds.Left, _normalDisplayBounds.Top, 128, 128)');expect(read('../app/Models/StickyNote.cs')).not.toContain('ThumbnailSnapshot')});
+ it('saves display-only state without touching UpdatedAt',()=>{const w=read('../app/Windows/StickyNoteWindow.cs');const start=w.indexOf('private void ApplyDisplayCycleMode');const end=w.indexOf('private void ApplyTransientWindowBounds',start);const body=w.slice(start,end);expect(body).toContain('NoteChanged?.Invoke(this, EventArgs.Empty);');expect(body).not.toMatch(/_note\.UpdatedAt\s*=/)});
+ it('keeps current release versions aligned', () => { expectReleaseVersionsAligned() })
+});

@@ -97,6 +97,11 @@ public sealed class BrowserImageCopyRequestedEventArgs : EventArgs
 
 public sealed partial class StickyNoteWindow : WpfWindow
 {
+    // Starting many WebView2 controls at exactly the same time causes their renderer/profile
+    // processes to compete heavily during application startup. Limit only each block's first
+    // navigation and stagger starts slightly; normal reload/navigation remains immediate.
+    private static readonly SemaphoreSlim BrowserInitialNavigationGate = new(2, 2);
+    private static readonly TimeSpan BrowserInitialNavigationStagger = TimeSpan.FromMilliseconds(180);
     private const int WmEnterSizeMove = 0x0231;
     private const int WmExitSizeMove = 0x0232;
     private const int WmMouseHWheel = 0x020E;
@@ -166,6 +171,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private readonly UIElement _leftResizeGrip;
     private readonly Grid _bodyGrid;
     private readonly Image _thumbnailImage;
+    private readonly Border _thumbnailMediaBadge;
     private readonly RowDefinition _textRow;
     private readonly RowDefinition _splitterRow;
     private readonly RowDefinition _cardsRow;
@@ -206,6 +212,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     private double _mediaWidthResizeStartWidth;
     private readonly DispatcherTimer _reminderTimer;
     private readonly DispatcherTimer _browserRefreshTimer;
+    private bool _browserRefreshCheckInProgress;
     private readonly Dictionary<Guid, WebView2> _inlineBrowsers = new();
     private readonly Dictionary<Guid, FrameworkElement> _mediaViewportElements = new();
     private readonly Dictionary<Guid, TextBlock> _browserRefreshStatusLabels = new();
@@ -250,6 +257,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
     public event EventHandler? DesktopGroupDragCompleted;
     public event Action<string>? SelectedNotesCommandRequested;
     public Func<int>? SelectedNotesCountProvider { get; set; }
+    public Func<IReadOnlyList<(Guid Id, string Title)>>? SelectedNotesGroupTraysProvider { get; set; }
 
     private static readonly IntPtr HwndBottom = new IntPtr(1);
     private const uint SwpNoSize = 0x0001;
@@ -326,17 +334,36 @@ public sealed partial class StickyNoteWindow : WpfWindow
         // deferred display restoration runs. Without this snapshot, the loaded Thumbnail
         // state can be overwritten with the field default (Normal).
         _startupDisplayCycleMode = ParseDisplayCycleMode(note.DisplayCycleMode);
-        _reminderTimer = new DispatcherTimer
+        _reminderTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromSeconds(15)
         };
-        _reminderTimer.Tick += (_, _) => CheckReminder();
+        _reminderTimer.Tick += (_, _) =>
+        {
+            if (!_note.ReminderEnabled)
+            {
+                _reminderTimer.Stop();
+                return;
+            }
 
-        _browserRefreshTimer = new DispatcherTimer
+            CheckReminder();
+            if (!_note.ReminderEnabled) _reminderTimer.Stop();
+        };
+
+        _browserRefreshTimer = new DispatcherTimer(DispatcherPriority.Background)
         {
             Interval = TimeSpan.FromSeconds(30)
         };
-        _browserRefreshTimer.Tick += async (_, _) => await CheckBrowserRefreshesAsync();
+        _browserRefreshTimer.Tick += async (_, _) =>
+        {
+            if (!HasBrowserRefreshWork())
+            {
+                _browserRefreshTimer.Stop();
+                return;
+            }
+
+            await CheckBrowserRefreshesAsync();
+        };
 
         Title = BuildWindowTitle();
         Width = Math.Max(220, note.Width);
@@ -597,9 +624,14 @@ public sealed partial class StickyNoteWindow : WpfWindow
             var parts = UnifiedNoteText.Split(_editor.Text);
             _note.TitleText = parts.Title;
             _note.Text = parts.Body;
-            _titleEditor.Text = parts.Title;
+            // Mirroring the hidden title editor must not trigger another full model flush.
+            _suppressChange = true;
+            try { _titleEditor.Text = parts.Title; }
+            finally { _suppressChange = false; }
             _titleViewer.Text = parts.Title;
             _viewer.Text = parts.Body;
+            // Keep the model current even before deferred startup initialization completes.
+            // Subsequent flushes reuse this package until text or formatting changes.
             _note.FormattedTextXamlPackage = _editor.SaveFormatting();
             MarkChanged();
         };
@@ -674,6 +706,35 @@ public sealed partial class StickyNoteWindow : WpfWindow
         Grid.SetRowSpan(_thumbnailImage, 3);
         Panel.SetZIndex(_thumbnailImage, 1000);
         body.Children.Add(_thumbnailImage);
+
+        _thumbnailMediaBadge = new Border
+        {
+            Width = 30,
+            Height = 30,
+            Margin = new Thickness(6),
+            Padding = new Thickness(1),
+            HorizontalAlignment = WpfHorizontalAlignment.Left,
+            VerticalAlignment = WpfVerticalAlignment.Top,
+            CornerRadius = new CornerRadius(15),
+            BorderThickness = new Thickness(2),
+            BorderBrush = new SolidColorBrush(WpfColor.FromArgb(245, 32, 32, 36)),
+            Background = new SolidColorBrush(WpfColor.FromArgb(235, 252, 252, 248)),
+            Visibility = WpfVisibility.Collapsed,
+            IsHitTestVisible = false,
+            Child = new TextBlock
+            {
+                FontSize = 16,
+                FontWeight = FontWeights.Bold,
+                Foreground = new SolidColorBrush(WpfColor.FromArgb(245, 0, 0, 0)),
+                HorizontalAlignment = WpfHorizontalAlignment.Center,
+                VerticalAlignment = WpfVerticalAlignment.Center,
+                TextAlignment = TextAlignment.Center
+            }
+        };
+        Grid.SetRow(_thumbnailMediaBadge, 0);
+        Grid.SetRowSpan(_thumbnailMediaBadge, 3);
+        Panel.SetZIndex(_thumbnailMediaBadge, 1001);
+        body.Children.Add(_thumbnailMediaBadge);
 
         Grid.SetRow(body, 3);
         grid.Children.Add(body);
@@ -787,8 +848,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
         SetEditMode(true, focusEditor: false, renderCards: false);
         ApplyEffectiveNoteOpacity();
         UpdateAlarmButtonVisual();
-        _reminderTimer.Start();
-        _browserRefreshTimer.Start();
+        UpdateBackgroundTimerState();
         Closed += (_, _) =>
         {
             _reminderTimer.Stop();
@@ -854,6 +914,35 @@ public sealed partial class StickyNoteWindow : WpfWindow
         {
             MarkChanged();
             UpdateAlarmButtonVisual();
+            UpdateBackgroundTimerState();
+        }
+    }
+
+    private bool HasBrowserRefreshWork()
+    {
+        return _note.Blocks.Any(x =>
+            x.Type == NoteBlockType.Url &&
+            x.BrowserRefreshMinutes > 0);
+    }
+
+    private void UpdateBackgroundTimerState()
+    {
+        if (_note.ReminderEnabled)
+        {
+            if (!_reminderTimer.IsEnabled) _reminderTimer.Start();
+        }
+        else
+        {
+            _reminderTimer.Stop();
+        }
+
+        if (HasBrowserRefreshWork())
+        {
+            if (!_browserRefreshTimer.IsEnabled) _browserRefreshTimer.Start();
+        }
+        else
+        {
+            _browserRefreshTimer.Stop();
         }
     }
 
@@ -958,6 +1047,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
         FireReminder(now);
         _note.ReminderEnabled = false;
+        _reminderTimer.Stop();
         UpdateAlarmStatusLabel();
     }
 
@@ -1530,9 +1620,17 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
 
         _inlineBrowserNavigationStarting.Add(block.Id);
+        var isInitialNavigation = !_inlineBrowserNavigatedUrls.ContainsKey(block.Id);
+        var initialGateHeld = false;
 
         try
         {
+            if (isInitialNavigation)
+            {
+                await BrowserInitialNavigationGate.WaitAsync();
+                initialGateHeld = true;
+            }
+
             await browser.EnsureCoreWebView2Async(await WebView2EnvironmentService.GetEnvironmentAsync());
             var core = browser.CoreWebView2;
             if (core == null)
@@ -1542,9 +1640,19 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
             if (_stickySaverNavigationHookedBlocks.Add(block.Id))
             {
-                core.NavigationCompleted += (_, _) =>
+                core.NavigationStarting += async (_, e) =>
                 {
+                    await ApplyBrowserColorSchemeAsync(browser, block, e.Uri);
+                };
+                core.NavigationCompleted += async (_, _) =>
+                {
+                    await ApplyBrowserColorSchemeAsync(browser, block);
+                    if (browser.Visibility != WpfVisibility.Visible)
+                    {
+                        browser.Visibility = WpfVisibility.Visible;
+                    }
                     _ = ApplyStickySaverBrowserVisualAsync(browser, _stickySaverVisualLevel);
+                    CaptureCurrentBrowserPageTitle(block, browser);
                 };
                 core.WebMessageReceived += (_, e) =>
                 {
@@ -1572,7 +1680,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
             }
 
             var browserExtensionInstalledNow = await BrowserExtensionRuntimeService.EnsureSavedExtensionsInstalledAsync(core.Profile);
-            ApplyBrowserColorScheme(browser, block, url);
+            await ApplyBrowserColorSchemeAsync(browser, block, url);
             try
             {
                 browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
@@ -1611,16 +1719,22 @@ public sealed partial class StickyNoteWindow : WpfWindow
         }
         finally
         {
+            if (initialGateHeld)
+            {
+                // Space first navigations slightly so browser renderer creation does not burst.
+                try { await Task.Delay(BrowserInitialNavigationStagger); } catch { }
+                BrowserInitialNavigationGate.Release();
+            }
             _inlineBrowserNavigationStarting.Remove(block.Id);
         }
     }
 
-    private void ApplyBrowserColorScheme(WebView2 browser, NoteBlock block, string? url = null)
+    private async Task ApplyBrowserColorSchemeAsync(WebView2 browser, NoteBlock block, string? url = null)
     {
         try
         {
             var targetUrl = string.IsNullOrWhiteSpace(url) ? GetCurrentBrowserUrl(block) : url;
-            BrowserColorSchemeStore.Apply(browser, targetUrl);
+            await BrowserColorSchemeStore.ApplyAsync(browser, targetUrl);
             UpdateBrowserColorSchemeLabel(block, targetUrl);
         }
         catch
@@ -1640,13 +1754,55 @@ public sealed partial class StickyNoteWindow : WpfWindow
             : UiText.T($"WebView2配色: {BrowserColorSchemeStore.GetEffectiveMode(currentUrl)}（既定設定）", $"WebView2 color scheme: {BrowserColorSchemeStore.GetEffectiveMode(currentUrl)} (default)");
     }
 
-    private async Task ApplyBrowserColorSchemeAndReloadAsync(NoteBlock block)
+    private async Task ApplyBrowserColorSchemeToOpenNotesAsync()
     {
-        if (_inlineBrowsers.TryGetValue(block.Id, out var browser) && browser.CoreWebView2 is not null)
+        // A site/default setting also applies to other open notes. Applying the
+        // media feature updates responsive pages without reloading their forms.
+        foreach (var window in System.Windows.Application.Current.Windows.OfType<StickyNoteWindow>().ToArray())
         {
-            ApplyBrowserColorScheme(browser, block);
+            foreach (var current in window._note.Blocks.Where(x => x.Type == NoteBlockType.Url).ToArray())
+            {
+                window.UpdateBrowserColorSchemeLabel(current);
+                if (window._inlineBrowsers.TryGetValue(current.Id, out var browser) && browser.CoreWebView2 is not null)
+                    await window.ApplyBrowserColorSchemeAsync(browser, current);
+            }
         }
-        await ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true);
+    }
+
+    private void AddBrowserDarkModeMenu(WinFormsContextMenuStrip menu, NoteBlock block)
+    {
+        var url = GetCurrentBrowserUrl(block);
+        var site = new WinFormsToolStripMenuItem(UiText.T("ダークモード（このサイト）", "Dark mode (this site)"));
+        var defaults = new WinFormsToolStripMenuItem(UiText.T("ダークモード（既定）", "Dark mode (default)"));
+        foreach (var mode in new[] { BrowserColorSchemeMode.Dark, BrowserColorSchemeMode.Light })
+        {
+            var label = mode == BrowserColorSchemeMode.Dark ? "On" : "Off";
+            var item = CreateWinFormsMenuItem(label, () =>
+            {
+                if (BrowserColorSchemeStore.SetSiteMode(GetCurrentBrowserUrl(block), mode))
+                    _ = ApplyBrowserColorSchemeToOpenNotesAsync();
+            });
+            item.Checked = BrowserColorSchemeStore.GetEffectiveMode(url) == mode;
+            item.Enabled = !string.IsNullOrWhiteSpace(BrowserColorSchemeStore.NormalizeHost(url));
+            site.DropDownItems.Add(item);
+            var defaultItem = CreateWinFormsMenuItem(label, () =>
+            {
+                BrowserColorSchemeStore.SetDefaultMode(mode);
+                _ = ApplyBrowserColorSchemeToOpenNotesAsync();
+            });
+            defaultItem.Checked = BrowserColorSchemeStore.GetDefaultMode() == mode;
+            defaults.DropDownItems.Add(defaultItem);
+        }
+        site.DropDownItems.Add(new WinFormsToolStripSeparator());
+        var reset = CreateWinFormsMenuItem(UiText.T("既定設定を使う", "Use default setting"), () =>
+        {
+            BrowserColorSchemeStore.RemoveSiteMode(GetCurrentBrowserUrl(block));
+            _ = ApplyBrowserColorSchemeToOpenNotesAsync();
+        });
+        reset.Checked = !BrowserColorSchemeStore.GetSiteMode(url).HasValue;
+        site.DropDownItems.Add(reset);
+        menu.Items.Add(site);
+        menu.Items.Add(defaults);
     }
 
     public void SetStickySaverVisualLevel(double level)
@@ -1792,7 +1948,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
                 await browser.EnsureCoreWebView2Async(await WebView2EnvironmentService.GetEnvironmentAsync());
                 if (browser.CoreWebView2 is not null)
                 {
-                    ApplyBrowserColorScheme(browser, block);
+                    await ApplyBrowserColorSchemeAsync(browser, block);
                     try
                     {
                         browser.ZoomFactor = block.MediaZoom is >= 0.25 and <= 5.0 ? block.MediaZoom : 1.0;
@@ -2055,7 +2211,7 @@ public sealed partial class StickyNoteWindow : WpfWindow
 
             if (e.ClickCount >= 2)
             {
-                OpenBlockWithDefaultApp(block);
+                HandleMediaDoubleClick(block);
                 e.Handled = true;
                 return;
             }
@@ -3071,6 +3227,7 @@ public void ToggleThumbnailDisplayFromPalette()
         {
             _displayCycleMode = StickyDisplayCycleMode.Normal;
             _thumbnailImage.Visibility = WpfVisibility.Collapsed;
+            _thumbnailMediaBadge.Visibility = WpfVisibility.Collapsed;
             _thumbnailImage.Source = null;
             _thumbnailSnapshot = null;
             _thumbnailHoverSnapshot = null;
@@ -3093,6 +3250,7 @@ public void ToggleThumbnailDisplayFromPalette()
         {
             _displayCycleMode = StickyDisplayCycleMode.DoubleSize;
             _thumbnailImage.Visibility = WpfVisibility.Collapsed;
+            _thumbnailMediaBadge.Visibility = WpfVisibility.Collapsed;
             _thumbnailImage.Source = null;
             _thumbnailSnapshot = null;
             _thumbnailHoverSnapshot = null;
@@ -3128,6 +3286,7 @@ public void ToggleThumbnailDisplayFromPalette()
             _deleteButton.Visibility = WpfVisibility.Collapsed;
             _thumbnailImage.Source = _thumbnailSnapshot;
             _thumbnailImage.Visibility = _thumbnailSnapshot is null ? WpfVisibility.Collapsed : WpfVisibility.Visible;
+            UpdateThumbnailMediaBadge();
             ApplyTransientWindowBounds(_normalDisplayBounds.Left, _normalDisplayBounds.Top, 128, 128);
             UpdateTimestampLabel();
         }
@@ -3140,6 +3299,45 @@ public void ToggleThumbnailDisplayFromPalette()
             // without touching UpdatedAt or starting cloud synchronization.
             NoteChanged?.Invoke(this, EventArgs.Empty);
         }
+    }
+
+    private void UpdateThumbnailMediaBadge()
+    {
+        if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail || _thumbnailSnapshot is null)
+        {
+            _thumbnailMediaBadge.Visibility = WpfVisibility.Collapsed;
+            return;
+        }
+
+        var block = GetCurrentCarouselMediaBlock() ?? _note.Blocks.FirstOrDefault();
+        var icon = GetThumbnailMediaBadgeIcon(block);
+        if (string.IsNullOrWhiteSpace(icon))
+        {
+            _thumbnailMediaBadge.Visibility = WpfVisibility.Collapsed;
+            return;
+        }
+
+        if (_thumbnailMediaBadge.Child is TextBlock text)
+        {
+            text.Text = icon;
+        }
+        _thumbnailMediaBadge.ToolTip = icon switch
+        {
+            "🎬" => UiText.T("動画", "Video"),
+            "🎵" => UiText.T("音楽", "Audio"),
+            "🔗" => UiText.T("URLリンク", "URL link"),
+            _ => null
+        };
+        _thumbnailMediaBadge.Visibility = WpfVisibility.Visible;
+    }
+
+    private static string GetThumbnailMediaBadgeIcon(NoteBlock? block)
+    {
+        if (block is null) return string.Empty;
+        if (block.Type == NoteBlockType.Video) return "🎬";
+        if (block.Type == NoteBlockType.Audio) return "🎵";
+        if (block.Type == NoteBlockType.Url || (block.Type == NoteBlockType.Image && !string.IsNullOrWhiteSpace(block.LinkUrl))) return "🔗";
+        return string.Empty;
     }
 
     private void ApplyTransientWindowBounds(double left, double top, double width, double height)
@@ -3188,6 +3386,70 @@ public void ToggleThumbnailDisplayFromPalette()
 
         if (_displayCycleMode != StickyDisplayCycleMode.Thumbnail || _thumbnailHoverSnapshot is null)
         {
+            return;
+        }
+
+        var currentBlock = GetCurrentCarouselMediaBlock() ?? _note.Blocks.FirstOrDefault();
+
+        // Thumbnail mode uses a captured Image instead of the original media element, so
+        // media click contracts have to be forwarded explicitly. Audio keeps the thumbnail
+        // visible while toggling the same persistent player used by normal/double-size notes.
+        if (currentBlock?.Type == NoteBlockType.Audio)
+        {
+            HideThumbnailHoverPreview();
+            if (e.ClickCount == 1)
+            {
+                StartOrToggleStickyMediaPlayback(currentBlock, continuous: false, preserveThumbnailDisplay: true);
+            }
+
+            // A second click belongs to the same double-click gesture. Do not immediately
+            // toggle playback back to pause or pin the hover preview over the thumbnail.
+            e.Handled = true;
+            return;
+        }
+
+        // Video thumbnails behave like MvView's transient player: one click opens a separate
+        // auto-playing preview window, another click closes it, and activating any other
+        // window stops playback and closes the transient preview.
+        if (currentBlock?.Type == NoteBlockType.Video)
+        {
+            HideThumbnailHoverPreview();
+            if (e.ClickCount == 1)
+            {
+                if (TryResolveReadableMediaSource(currentBlock, out var videoPath, out var diagnostic))
+                {
+                    if (!PreviewWindow.ToggleThumbnailVideo(currentBlock, videoPath))
+                    {
+                        ShowMediaAccessError(new[] { $"{GetCarouselDisplayTitle(currentBlock)}: {diagnostic}" });
+                    }
+                }
+                else
+                {
+                    ShowMediaAccessError(new[] { $"{GetCarouselDisplayTitle(currentBlock)}: {diagnostic}" });
+                }
+            }
+
+            e.Handled = true;
+            return;
+        }
+
+        // Linked images keep their established double-click contract (open LinkUrl). A plain
+        // image now uses double-click to leave thumbnail mode and open MvSticky's inline image
+        // preview, while single-click/hover still provides the lightweight enlarged snapshot.
+        if (e.ClickCount >= 2 && currentBlock?.Type == NoteBlockType.Image)
+        {
+            HideThumbnailHoverPreview();
+            if (TryGetImageLinkUrl(currentBlock, out _))
+            {
+                HandleMediaDoubleClick(currentBlock);
+            }
+            else
+            {
+                ApplyDisplayCycleMode(StickyDisplayCycleMode.Normal, persist: true);
+                TryOpenPreview(currentBlock);
+            }
+
+            e.Handled = true;
             return;
         }
 
@@ -4035,6 +4297,20 @@ public void ToggleThumbnailDisplayFromPalette()
     {
         var menu = CreateDarkWinFormsMenu();
         AddWinFormsMenuTitle(menu, UiText.T("選択付箋", "Selected notes"));
+        if ((SelectedNotesCountProvider?.Invoke() ?? 0) >= 2)
+        {
+            menu.Items.Add(CreateWinFormsMenuItem(UiText.T("グループトレイ（新規）", "Group tray (new)"), () => SelectedNotesCommandRequested?.Invoke("GroupTrayNew")));
+            var addToTray = new WinFormsToolStripMenuItem(UiText.T("グループトレイ（追加）", "Group tray (add)"));
+            var trays = SelectedNotesGroupTraysProvider?.Invoke() ?? Array.Empty<(Guid Id, string Title)>();
+            foreach (var tray in trays)
+            {
+                var id = tray.Id;
+                addToTray.DropDownItems.Add(CreateWinFormsMenuItem(tray.Title, () => SelectedNotesCommandRequested?.Invoke("GroupTrayAdd:" + id.ToString("D"))));
+            }
+            if (trays.Count == 0) addToTray.Enabled = false;
+            menu.Items.Add(addToTray);
+        }
+        menu.Items.Add(CreateWinFormsMenuItem(UiText.T("グループ外す", "Remove from group"), () => SelectedNotesCommandRequested?.Invoke("GroupTrayRemove")));
         menu.Items.Add(new WinFormsToolStripSeparator());
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を上端合わせ", "Align selected notes to top"), () => SelectedNotesCommandRequested?.Invoke("AlignTop")));
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("選択付箋を左端合わせ", "Align selected notes to left"), () => SelectedNotesCommandRequested?.Invoke("AlignLeft")));
@@ -4667,6 +4943,7 @@ public void ToggleThumbnailDisplayFromPalette()
             AddWinFormsMenuTitle(menu, UiText.T("URLメディア", "URL media"));
             menu.Items.Add(new WinFormsToolStripSeparator());
             menu.Items.Add(CreateWinFormsMenuItem("ブラウザ更新（F5)", () => ReloadInlineBrowser(block)));
+            AddBrowserDarkModeMenu(menu, block);
 
             var browserOpen = new WinFormsToolStripMenuItem(UiText.T("ブラウザで開く", "Open in browser"));
             browserOpen.DropDownItems.Add(CreateWinFormsMenuItem("Chrome", () => OpenUrlInSpecificBrowser(block, "chrome")));
@@ -4951,7 +5228,131 @@ public void ToggleThumbnailDisplayFromPalette()
             }
         }));
 
+        if (block.Type == NoteBlockType.Image)
+        {
+            menu.Items.Add(new WinFormsToolStripSeparator());
+            menu.Items.Add(CreateWinFormsMenuItem(
+                UiText.T("イメージにLinkを付ける", "Add link to image"),
+                () => EditImageLinkUrl(block)));
+        }
+
         menu.Items.Add(CreateWinFormsMenuItem(UiText.T("メディアを再リンク...", "Relink media..."), () => RelinkMediaBlock(block)));
+    }
+
+    private void EditImageLinkUrl(NoteBlock block)
+    {
+        if (block.Type != NoteBlockType.Image)
+        {
+            return;
+        }
+
+        var dialog = new WpfWindow
+        {
+            Title = UiText.T("イメージにLinkを付ける", "Add link to image"),
+            Owner = this,
+            Width = 520,
+            Height = 190,
+            ResizeMode = WpfResizeMode.NoResize,
+            WindowStartupLocation = WindowStartupLocation.CenterOwner,
+            Background = new SolidColorBrush(WpfColor.FromRgb(34, 35, 39)),
+            Foreground = WpfBrushes.White,
+            ShowInTaskbar = false
+        };
+
+        var root = new Grid { Margin = new Thickness(18) };
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+
+        var guide = new TextBlock
+        {
+            Text = UiText.T(
+                "画像をダブルクリックしたときに開くURLを入力してください。空欄で保存するとLinkを解除します。",
+                "Enter the URL to open when this image is double-clicked. Save an empty value to remove the link."),
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 10),
+            Foreground = new SolidColorBrush(WpfColor.FromRgb(230, 230, 235))
+        };
+        Grid.SetRow(guide, 0);
+        root.Children.Add(guide);
+
+        var input = new WpfTextBox
+        {
+            Text = block.LinkUrl ?? string.Empty,
+            MinHeight = 30,
+            FontSize = 14,
+            Padding = new Thickness(7, 4, 7, 4),
+            Background = new SolidColorBrush(WpfColor.FromRgb(24, 25, 29)),
+            Foreground = WpfBrushes.White,
+            BorderBrush = new SolidColorBrush(WpfColor.FromRgb(95, 100, 112)),
+            BorderThickness = new Thickness(1)
+        };
+        Grid.SetRow(input, 1);
+        root.Children.Add(input);
+
+        var buttons = new StackPanel
+        {
+            Orientation = WpfOrientation.Horizontal,
+            HorizontalAlignment = WpfHorizontalAlignment.Right,
+            Margin = new Thickness(0, 14, 0, 0)
+        };
+        var ok = new WpfButton
+        {
+            Content = UiText.T("保存", "Save"),
+            Width = 88,
+            Height = 30,
+            Margin = new Thickness(0, 0, 8, 0),
+            IsDefault = true
+        };
+        var cancel = new WpfButton
+        {
+            Content = UiText.T("キャンセル", "Cancel"),
+            Width = 88,
+            Height = 30,
+            IsCancel = true
+        };
+        buttons.Children.Add(ok);
+        buttons.Children.Add(cancel);
+        Grid.SetRow(buttons, 2);
+        root.Children.Add(buttons);
+        dialog.Content = root;
+
+        ok.Click += (_, _) =>
+        {
+            var value = input.Text.Trim();
+            if (value.Length > 0 && (!Uri.TryCreate(value, UriKind.Absolute, out var uri) ||
+                                     (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps)))
+            {
+                WpfMessageBox.Show(
+                    dialog,
+                    UiText.T("http:// または https:// で始まるURLを入力してください。", "Enter a URL beginning with http:// or https://."),
+                    "MvSticky",
+                    WpfMessageBoxButton.OK,
+                    WpfMessageBoxImage.Warning);
+                input.Focus();
+                input.SelectAll();
+                return;
+            }
+
+            block.LinkUrl = value;
+            dialog.DialogResult = true;
+        };
+
+        dialog.Loaded += (_, _) =>
+        {
+            input.Focus();
+            input.SelectAll();
+        };
+
+        if (dialog.ShowDialog() == true)
+        {
+            if (_displayCycleMode == StickyDisplayCycleMode.Thumbnail)
+            {
+                UpdateThumbnailMediaBadge();
+            }
+            RenderCards();
+            MarkChanged();
+        }
     }
 
     private void RelinkMediaBlock(NoteBlock block)
@@ -8636,7 +9037,7 @@ public void ToggleThumbnailDisplayFromPalette()
 
             if (e.ClickCount >= 2)
             {
-                OpenBlockWithDefaultApp(block);
+                HandleMediaDoubleClick(block);
                 _dragMoved = false;
                 _dragBlock = null;
                 e.Handled = true;
@@ -9018,6 +9419,37 @@ public void ToggleThumbnailDisplayFromPalette()
         Grid.SetRow(visual, 0);
         grid.Children.Add(visual);
 
+        var badgeIcon = GetThumbnailMediaBadgeIcon(block);
+        if (!string.IsNullOrWhiteSpace(badgeIcon))
+        {
+            var badge = new Border
+            {
+                Width = 24,
+                Height = 24,
+                Margin = new Thickness(4),
+                HorizontalAlignment = WpfHorizontalAlignment.Left,
+                VerticalAlignment = WpfVerticalAlignment.Top,
+                CornerRadius = new CornerRadius(12),
+                BorderThickness = new Thickness(1.5),
+                BorderBrush = new SolidColorBrush(WpfColor.FromArgb(245, 32, 32, 36)),
+                Background = new SolidColorBrush(WpfColor.FromArgb(235, 252, 252, 248)),
+                IsHitTestVisible = false,
+                Child = new TextBlock
+                {
+                    Text = badgeIcon,
+                    FontSize = 12,
+                    FontWeight = FontWeights.Bold,
+                    Foreground = new SolidColorBrush(WpfColor.FromArgb(245, 0, 0, 0)),
+                    HorizontalAlignment = WpfHorizontalAlignment.Center,
+                    VerticalAlignment = WpfVerticalAlignment.Center,
+                    TextAlignment = TextAlignment.Center
+                }
+            };
+            Grid.SetRow(badge, 0);
+            Panel.SetZIndex(badge, 5);
+            grid.Children.Add(badge);
+        }
+
         var label = new TextBlock
         {
             Text = $"{index + 1}. {Path.GetFileNameWithoutExtension(name)}",
@@ -9269,7 +9701,7 @@ public void ToggleThumbnailDisplayFromPalette()
 
             if (e.ClickCount >= 2)
             {
-                OpenBlockWithDefaultApp(block);
+                HandleMediaDoubleClick(block);
                 _dragMoved = false;
                 _dragBlock = null;
                 e.Handled = true;
@@ -9564,6 +9996,25 @@ public void ToggleThumbnailDisplayFromPalette()
         }
 
         OpenSource(target);
+    }
+
+    private void HandleMediaDoubleClick(NoteBlock block)
+    {
+        if (block.Type == NoteBlockType.Image && TryGetImageLinkUrl(block, out var linkUrl))
+        {
+            OpenSource(linkUrl);
+            return;
+        }
+
+        OpenBlockWithDefaultApp(block);
+    }
+
+    private static bool TryGetImageLinkUrl(NoteBlock block, out string linkUrl)
+    {
+        linkUrl = (block.LinkUrl ?? string.Empty).Trim();
+        return block.Type == NoteBlockType.Image &&
+               Uri.TryCreate(linkUrl, UriKind.Absolute, out var uri) &&
+               (uri.Scheme == Uri.UriSchemeHttp || uri.Scheme == Uri.UriSchemeHttps);
     }
 
     private void OpenUrlInSpecificBrowser(NoteBlock block, string browserName)
@@ -9893,6 +10344,7 @@ public void ToggleThumbnailDisplayFromPalette()
 
             RenderCards();
             MarkChanged();
+            UpdateBackgroundTimerState();
         }
     }
 
@@ -9959,6 +10411,9 @@ public void ToggleThumbnailDisplayFromPalette()
 
     private async Task CheckBrowserRefreshesAsync()
     {
+        // A slow WebView script/navigation can outlive the timer interval.
+        if (_browserRefreshCheckInProgress) return;
+        _browserRefreshCheckInProgress = true;
         try
         {
             var now = DateTime.Now;
@@ -10017,6 +10472,7 @@ public void ToggleThumbnailDisplayFromPalette()
         {
             // 自動更新タイマーの例外で付箋全体を落とさない。
         }
+        finally { _browserRefreshCheckInProgress = false; }
     }
 
     private static void CopyBlockToClipboard(NoteBlock block, bool copyAsFileDrop)
@@ -10848,6 +11304,29 @@ public void ToggleThumbnailDisplayFromPalette()
             return browserHost;
         }
 
+        // While WebView2 initializes, show the latest captured page instead of an empty frame.
+        // Hide only the first WebView2 surface until NavigationCompleted so its initial white
+        // background does not cover the cached page preview.
+        var showStartupThumbnail =
+            !_inlineBrowserNavigatedUrls.ContainsKey(block.Id) &&
+            !string.IsNullOrWhiteSpace(block.BrowserThumbnailPath) &&
+            File.Exists(block.BrowserThumbnailPath);
+        if (showStartupThumbnail)
+        {
+            var startupPreview = LoadBitmapSource(
+                block.BrowserThumbnailPath,
+                (int)Math.Max(320, previewWidth * 1.4));
+            if (startupPreview is not null)
+            {
+                browserHost.Children.Add(new WpfImage
+                {
+                    Source = startupPreview,
+                    Stretch = Stretch.UniformToFill,
+                    IsHitTestVisible = false
+                });
+            }
+        }
+
         try
         {
             if (!_inlineBrowsers.TryGetValue(block.Id, out var browser))
@@ -10864,6 +11343,14 @@ public void ToggleThumbnailDisplayFromPalette()
 
             browser.Width = previewWidth;
             browser.Height = height;
+            if (showStartupThumbnail)
+            {
+                browser.Visibility = WpfVisibility.Hidden;
+            }
+            else if (browser.Visibility != WpfVisibility.Visible)
+            {
+                browser.Visibility = WpfVisibility.Visible;
+            }
             browserHost.Loaded += (_, _) =>
             {
                 ResizeInlineBrowserToHost(browserHost, browser);
@@ -11009,7 +11496,7 @@ public void ToggleThumbnailDisplayFromPalette()
             FontWeight = FontWeights.SemiBold,
             VerticalAlignment = WpfVerticalAlignment.Center,
             Margin = new Thickness(2, 0, 6, 0),
-            ToolTip = UiText.T("WebView2配色（パズルボタン右クリックで設定）", "WebView2 color scheme (right-click the puzzle button to configure)")
+            ToolTip = UiText.T("WebView2配色（右上メニューでダークモードを設定）", "WebView2 color scheme (configure dark mode in the top-right menu)")
         };
         _browserColorSchemeLabels[block.Id] = colorScheme;
         Grid.SetColumn(colorScheme, 5);
@@ -11052,7 +11539,7 @@ public void ToggleThumbnailDisplayFromPalette()
                 () => ReloadBrokenBrowserImagesAsync(block),
                 () => ReloadBrowserContentAsync(block, forceNavigateIfNeeded: true),
                 () => GetCurrentBrowserUrl(block),
-                () => ApplyBrowserColorSchemeAndReloadAsync(block),
+                () => ApplyBrowserColorSchemeToOpenNotesAsync(),
                 () => UpdateBrowserColorSchemeLabel(block));
         };
         Grid.SetColumn(extensions, 9);
@@ -11165,6 +11652,30 @@ public void ToggleThumbnailDisplayFromPalette()
         }
 
         return NormalizeBrowserUrl(block.Source);
+    }
+
+    private void CaptureCurrentBrowserPageTitle(NoteBlock block, Microsoft.Web.WebView2.Wpf.WebView2 browser)
+    {
+        try
+        {
+            var title = browser.CoreWebView2?.DocumentTitle?.Trim();
+            if (string.IsNullOrWhiteSpace(title) || string.Equals(block.Title, title, StringComparison.Ordinal))
+            {
+                return;
+            }
+
+            block.Title = title;
+            block.BrowserLastRefreshAt = DateTime.Now;
+            if (!_suppressChange)
+            {
+                _note.UpdatedAt = DateTime.Now;
+                NoteChanged?.Invoke(this, EventArgs.Empty);
+            }
+        }
+        catch
+        {
+            // A transient WebView2 shutdown/navigation race must not affect browsing.
+        }
     }
 
     private string GetCurrentBrowserTitle(NoteBlock block, string fallbackUrl)

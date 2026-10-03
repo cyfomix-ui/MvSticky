@@ -41,9 +41,11 @@ public sealed class NoteStore
     };
     private volatile bool _savingBlocked;
 
-    public NoteStore()
+    public NoteStore() : this(Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MvSticky")) { }
+
+    internal NoteStore(string dataDirectory)
     {
-        _dataDir = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "MvSticky");
+        _dataDir = dataDirectory;
         _notesPath = Path.Combine(_dataDir, "notes.json");
         _historyDir = Path.Combine(_dataDir, "Backup", "history");
         _brokenDir = Path.Combine(_dataDir, "broken");
@@ -67,7 +69,7 @@ public sealed class NoteStore
         if (TryReadValidated(_notesPath, out var notes, out var error))
         {
             _savingBlocked = false;
-            TryCreateHistorySnapshot(_notesPath, notes!);
+            TryCreateHistorySnapshot(_notesPath);
             return new NoteLoadResult { IsSuccess = true, Notes = notes!, SourcePath = _notesPath };
         }
 
@@ -115,12 +117,26 @@ public sealed class NoteStore
         finally { _saveGate.Release(); }
     }
 
-    private void AtomicWrite(List<StickyNote> notes)
+    // Capture on the owning UI thread. The immutable JSON can then be written on a worker
+    // without enumerating live ObservableCollections or racing edits / Cloud updates.
+    internal string CreateSnapshot(IEnumerable<StickyNote> notes) => JsonSerializer.Serialize(notes.ToList(), _jsonOptions);
+
+    internal void SaveSnapshot(string json)
+    {
+        if (_savingBlocked)
+            throw new InvalidOperationException("notes.json の復旧方法が選択されるまで保存は停止されています。");
+        _saveGate.Wait();
+        try { AtomicWriteJson(json); }
+        finally { _saveGate.Release(); }
+    }
+
+    private void AtomicWrite(List<StickyNote> notes) => AtomicWriteJson(CreateSnapshot(notes));
+
+    private void AtomicWriteJson(string json)
     {
         Directory.CreateDirectory(_dataDir);
         var tmp = _notesPath + ".tmp";
         var backup = _notesPath + ".bak";
-        var json = JsonSerializer.Serialize(notes, _jsonOptions);
 
         using (var stream = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None, 64 * 1024, FileOptions.WriteThrough))
         using (var writer = new StreamWriter(stream, new UTF8Encoding(false)))
@@ -145,7 +161,7 @@ public sealed class NoteStore
             File.Move(tmp, _notesPath);
         }
 
-        TryCreateHistorySnapshot(_notesPath, notes);
+        TryCreateHistorySnapshot(_notesPath);
     }
 
     private bool TryReadValidated(string path, out List<StickyNote>? notes, out string error)
@@ -196,7 +212,7 @@ public sealed class NoteStore
         catch { }
     }
 
-    private void TryCreateHistorySnapshot(string sourcePath, List<StickyNote> notes)
+    private void TryCreateHistorySnapshot(string sourcePath)
     {
         try
         {

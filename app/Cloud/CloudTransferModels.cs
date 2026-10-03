@@ -169,6 +169,7 @@ public sealed class CloudNoteBlock
     public Guid Id { get; init; }
     public string Type { get; init; } = string.Empty;
     public string Source { get; init; } = string.Empty;
+    public string LinkUrl { get; init; } = string.Empty;
     public string Title { get; init; } = string.Empty;
     public bool BrowserInlineMode { get; init; }
     public bool BrowserThumbnailMode { get; init; }

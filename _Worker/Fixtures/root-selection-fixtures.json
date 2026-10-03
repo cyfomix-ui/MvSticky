@@ -1,0 +1,77 @@
+{
+  "selectionVersion": 1,
+  "cases": [
+    {
+      "name": "order-independent-complete-root",
+      "candidates": [
+        {
+          "rootId": "root-a",
+          "manifestFileId": "man-a",
+          "complete": false,
+          "manifestEntries": 27,
+          "resolvedNotes": 26,
+          "generation": 20,
+          "updatedAtUtc": "2026-07-31T00:00:00Z"
+        },
+        {
+          "rootId": "root-b",
+          "manifestFileId": "man-b",
+          "complete": true,
+          "manifestEntries": 26,
+          "resolvedNotes": 26,
+          "generation": 10,
+          "updatedAtUtc": "2026-07-30T00:00:00Z"
+        }
+      ],
+      "expectedRootId": "root-b"
+    },
+    {
+      "name": "two-complete-generation-wins",
+      "candidates": [
+        {
+          "rootId": "root-a",
+          "manifestFileId": "man-a",
+          "complete": true,
+          "manifestEntries": 6,
+          "resolvedNotes": 6,
+          "generation": 10,
+          "updatedAtUtc": "2026-07-30T00:00:00Z"
+        },
+        {
+          "rootId": "root-b",
+          "manifestFileId": "man-b",
+          "complete": true,
+          "manifestEntries": 27,
+          "resolvedNotes": 27,
+          "generation": 20,
+          "updatedAtUtc": "2026-07-31T00:00:00Z"
+        }
+      ],
+      "expectedRootId": "root-b"
+    },
+    {
+      "name": "stable-id-tie-break",
+      "candidates": [
+        {
+          "rootId": "root-z",
+          "manifestFileId": "man-z",
+          "complete": true,
+          "manifestEntries": 8,
+          "resolvedNotes": 8,
+          "generation": 10,
+          "updatedAtUtc": "2026-07-30T00:00:00Z"
+        },
+        {
+          "rootId": "root-a",
+          "manifestFileId": "man-a",
+          "complete": true,
+          "manifestEntries": 8,
+          "resolvedNotes": 8,
+          "generation": 10,
+          "updatedAtUtc": "2026-07-30T00:00:00Z"
+        }
+      ],
+      "expectedRootId": "root-a"
+    }
+  ]
+}

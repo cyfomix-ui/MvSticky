@@ -13,6 +13,7 @@ public static class BrowserExtensionRuntimeService
     private static readonly SemaphoreSlim Gate = new(1, 1);
     private static readonly HashSet<string> AttemptedFolders = new(StringComparer.OrdinalIgnoreCase);
     private static readonly BrowserExtensionStore Store = new();
+    private static bool _profilePreparationCompleted;
 
     public static string LastStatus { get; private set; } = string.Empty;
 
@@ -21,6 +22,7 @@ public static class BrowserExtensionRuntimeService
         lock (AttemptedFolders)
         {
             AttemptedFolders.Clear();
+            _profilePreparationCompleted = false;
         }
     }
 
@@ -32,10 +34,19 @@ public static class BrowserExtensionRuntimeService
             return 0;
         }
 
+        lock (AttemptedFolders)
+        {
+            if (_profilePreparationCompleted)
+            {
+                return 0;
+            }
+        }
+
         var records = Store.Load();
         if (records.Count == 0)
         {
             LastStatus = "保存済み拡張機能はありません。";
+            lock (AttemptedFolders) _profilePreparationCompleted = true;
             return 0;
         }
 
@@ -49,6 +60,11 @@ public static class BrowserExtensionRuntimeService
         await Gate.WaitAsync();
         try
         {
+            lock (AttemptedFolders)
+            {
+                if (_profilePreparationCompleted) return 0;
+            }
+
             var installed = 0;
             var skipped = 0;
             var failed = 0;
@@ -97,6 +113,7 @@ public static class BrowserExtensionRuntimeService
             }
 
             LastStatus = $"保存済み拡張機能の再適用: Install/確認 {installed}件, skip {skipped}件, failed {failed}件";
+            lock (AttemptedFolders) _profilePreparationCompleted = true;
             return installed;
         }
         finally

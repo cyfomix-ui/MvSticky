@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.IO;
 using System.Threading.Tasks;
 using System.Windows;
@@ -51,7 +51,7 @@ public sealed class WebThumbnailCaptureWindow : Window
         await _webView.EnsureCoreWebView2Async();
         try
         {
-            BrowserColorSchemeStore.Apply(_webView, url);
+            await BrowserColorSchemeStore.ApplyAsync(_webView, url);
         }
         catch
         {

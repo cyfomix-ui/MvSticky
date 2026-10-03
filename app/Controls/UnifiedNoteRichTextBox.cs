@@ -12,6 +12,17 @@ namespace MvSticky.Controls;
 /// <summary>Always-editable note surface with plain-text compatibility and optional XamlPackage formatting.</summary>
 public sealed class UnifiedNoteRichTextBox : RichTextBox
 {
+    private string? _cachedFormatting;
+    private string? _cachedPlainText;
+
+    protected override void OnTextChanged(TextChangedEventArgs e)
+    {
+        // Invalidate before subscribers run, including formatting-only edits and Undo/Redo.
+        _cachedFormatting = null;
+        _cachedPlainText = null;
+        base.OnTextChanged(e);
+    }
+
     public string Text
     {
         get => GetPlainText();
@@ -28,9 +39,10 @@ public sealed class UnifiedNoteRichTextBox : RichTextBox
 
     public string GetPlainText()
     {
+        if (_cachedPlainText is not null) return _cachedPlainText;
         var text = new TextRange(Document.ContentStart, Document.ContentEnd).Text;
         // FlowDocument contributes one structural line break. Preserve all user-entered breaks.
-        return text.EndsWith("\r\n", StringComparison.Ordinal) ? text[..^2] : text;
+        return _cachedPlainText = text.EndsWith("\r\n", StringComparison.Ordinal) ? text[..^2] : text;
     }
 
     public void SetPlainText(string text)
@@ -50,9 +62,10 @@ public sealed class UnifiedNoteRichTextBox : RichTextBox
 
     public string SaveFormatting()
     {
+        if (_cachedFormatting is not null) return _cachedFormatting;
         using var stream = new MemoryStream();
         new TextRange(Document.ContentStart, Document.ContentEnd).Save(stream, DataFormats.XamlPackage);
-        return Convert.ToBase64String(stream.ToArray());
+        return _cachedFormatting = Convert.ToBase64String(stream.ToArray());
     }
 
     public bool TryLoadFormatting(string? base64)

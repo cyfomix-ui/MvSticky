@@ -59,3 +59,15 @@ mobile-pwa/.firebaserc
 # Local official build configuration
 BuildConfiguration.json
 mobile-pwa/.env.local
+
+# Local backups, working files and build reports
+/_OldSource/
+/_BuildLogs/
+/_AI_HANDOFF.md
+/_backup_manifest.txt
+/_SampleSource/
+/_Worker/*
+!/_Worker/Fixtures/
+/_Worker/Fixtures/*
+!/_Worker/Fixtures/root-selection-fixtures.json
+*.mvstickypack

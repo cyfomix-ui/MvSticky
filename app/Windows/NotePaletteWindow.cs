@@ -1433,8 +1433,9 @@ public sealed class NotePaletteWindow : Window
             // 現在の表示モードに合わせた実配置サイズを描画する。
             var displayWidth = GetDisplayedNoteWidth(note);
             var displayHeight = GetDisplayedNoteHeight(note);
-            var nw = Math.Max(10, displayWidth * scale);
-            var nh = Math.Max(8, displayHeight * scale);
+            var mapBounds = GetNoteMapBounds(note, displayWidth, displayHeight);
+            var nw = Math.Max(10, mapBounds.Width * scale);
+            var nh = Math.Max(8, mapBounds.Height * scale);
             var highlighted = _hoveredNoteId == note.Id || _selectedNoteIds.Contains(note.Id);
             var markerContent = new Grid
             {
@@ -1571,16 +1572,37 @@ public sealed class NotePaletteWindow : Window
                             {
                                 state.Note,
                                 state.Marker,
-                                Left = state.StartLeft + _dragGroupDeltaLeft,
-                                Top = state.StartTop + _dragGroupDeltaTop,
+                                MapLeft = state.StartLeft + _dragGroupDeltaLeft,
+                                MapTop = state.StartTop + _dragGroupDeltaTop,
+                                state.MapWidth,
+                                state.MapHeight,
                                 Width = state.Note.Width,
                                 Height = state.Note.Height
+                            })
+                            .Select(state =>
+                            {
+                                var position = MapPositionToNotePosition(
+                                    state.MapLeft,
+                                    state.MapTop,
+                                    state.MapWidth,
+                                    state.MapHeight);
+                                return new
+                                {
+                                    state.Note,
+                                    state.Marker,
+                                    state.MapLeft,
+                                    state.MapTop,
+                                    Left = position.X,
+                                    Top = position.Y,
+                                    state.Width,
+                                    state.Height
+                                };
                             })
                             .ToList();
 
                         foreach (var state in finalStates)
                         {
-                            CommitDraggedMarkerVisual(state.Marker, state.Left, state.Top);
+                            CommitDraggedMarkerVisual(state.Marker, state.MapLeft, state.MapTop);
                         }
 
                         ClearMarkerDragState();
@@ -1664,8 +1686,8 @@ public sealed class NotePaletteWindow : Window
                 SetHoveredNote(marker.IsMouseOver ? note.Id : null, scrollListIntoView: marker.IsMouseOver);
             };
 
-            Canvas.SetLeft(marker, ox + (note.Left - left) * scale);
-            Canvas.SetTop(marker, oy + (note.Top - top) * scale);
+            Canvas.SetLeft(marker, ox + (mapBounds.Left - left) * scale);
+            Canvas.SetTop(marker, oy + (mapBounds.Top - top) * scale);
             _mapMarkers[note.Id] = marker;
             _mapMarkerOverlays[note.Id] = overlay;
             _mapCanvas.Children.Add(marker);
@@ -1784,20 +1806,22 @@ public sealed class NotePaletteWindow : Window
         _draggingMarker = clickedMarker;
         _dragStartMapPoint = startPoint;
         _dragLastMapPoint = startPoint;
-        _dragStartNoteLeft = clickedNote.Left;
-        _dragStartNoteTop = clickedNote.Top;
-        _dragPreviewLeft = clickedNote.Left;
-        _dragPreviewTop = clickedNote.Top;
+        var clickedBounds = GetNoteMapBounds(clickedNote);
+        _dragStartNoteLeft = clickedBounds.Left;
+        _dragStartNoteTop = clickedBounds.Top;
+        _dragPreviewLeft = clickedBounds.Left;
+        _dragPreviewTop = clickedBounds.Top;
         _dragGroupDeltaLeft = 0;
         _dragGroupDeltaTop = 0;
         _isDraggingMarker = false;
         _endingMarkerDrag = false;
 
         var dragNotes = GetNotesToDrag(clickedNote);
-        _dragGroupMinLeft = dragNotes.Min(n => n.Left);
-        _dragGroupMinTop = dragNotes.Min(n => n.Top);
-        _dragGroupMaxRight = dragNotes.Max(n => n.Left + GetDisplayedNoteWidth(n));
-        _dragGroupMaxBottom = dragNotes.Max(n => n.Top + GetDisplayedNoteHeight(n));
+        var dragBounds = dragNotes.ToDictionary(n => n.Id, n => GetNoteMapBounds(n));
+        _dragGroupMinLeft = dragBounds.Values.Min(b => b.Left);
+        _dragGroupMinTop = dragBounds.Values.Min(b => b.Top);
+        _dragGroupMaxRight = dragBounds.Values.Max(b => b.Right);
+        _dragGroupMaxBottom = dragBounds.Values.Max(b => b.Bottom);
 
         foreach (var note in dragNotes)
         {
@@ -1808,7 +1832,9 @@ public sealed class NotePaletteWindow : Window
 
             var transform = new TranslateTransform();
             marker.RenderTransform = transform;
-            _draggedNotes.Add(new DraggedNoteState(note, marker, transform, note.Left, note.Top));
+            var bounds = dragBounds[note.Id];
+            _draggedNotes.Add(new DraggedNoteState(
+                note, marker, transform, bounds.Left, bounds.Top, bounds.Width, bounds.Height));
             if (ReferenceEquals(marker, clickedMarker))
             {
                 _draggingMarkerTransform = transform;
@@ -1892,10 +1918,11 @@ public sealed class NotePaletteWindow : Window
         return _notes.Where(n => IsNoteOnScreen(n, screen)).ToList();
     }
 
-    private static bool IsNoteOnScreen(StickyNote note, ScreenDipRect screen)
+    private bool IsNoteOnScreen(StickyNote note, ScreenDipRect screen)
     {
-        var centerX = note.Left + Math.Max(1, note.Width) / 2.0;
-        var centerY = note.Top + Math.Max(1, note.Height) / 2.0;
+        var bounds = GetNoteMapBounds(note);
+        var centerX = bounds.Left + bounds.Width / 2.0;
+        var centerY = bounds.Top + bounds.Height / 2.0;
         return centerX >= screen.Left && centerX <= screen.Right && centerY >= screen.Top && centerY <= screen.Bottom;
     }
 
@@ -2251,14 +2278,14 @@ public sealed class NotePaletteWindow : Window
             case AlignOperation.Tile:
             {
                 var ordered = notes.OrderBy(n => n.Top).ThenBy(n => n.Left).ToList();
-                var x = screen.Left + 8;
-                var y = screen.Top + 8;
+                var x = screen.SourceLeft + 8;
+                var y = screen.SourceTop + 8;
                 var rowHeight = 0.0;
                 foreach (var note in ordered)
                 {
-                    if (x + note.Width > screen.Right - 8 && x > screen.Left + 8)
+                    if (x + note.Width > screen.SourceRight - 8 && x > screen.SourceLeft + 8)
                     {
-                        x = screen.Left + 8;
+                        x = screen.SourceLeft + 8;
                         y += rowHeight + 8;
                         rowHeight = 0;
                     }
@@ -2292,22 +2319,91 @@ public sealed class NotePaletteWindow : Window
 
     private static void ClampToScreen(ScreenDipRect screen, ref double left, ref double top, double width, double height)
     {
-        var maxLeft = Math.Max(screen.Left, screen.Right - width);
-        var maxTop = Math.Max(screen.Top, screen.Bottom - height);
-        left = Math.Min(Math.Max(left, screen.Left), maxLeft);
-        top = Math.Min(Math.Max(top, screen.Top), maxTop);
+        var maxLeft = Math.Max(screen.SourceLeft, screen.SourceRight - width);
+        var maxTop = Math.Max(screen.SourceTop, screen.SourceBottom - height);
+        left = Math.Min(Math.Max(left, screen.SourceLeft), maxLeft);
+        top = Math.Min(Math.Max(top, screen.SourceTop), maxTop);
     }
 
     private ScreenDipRect ToDipRect(WinFormsScreen screen)
     {
-        var topLeft = DevicePixelsToDips(screen.Bounds.Left, screen.Bounds.Top);
-        var bottomRight = DevicePixelsToDips(screen.Bounds.Right, screen.Bounds.Bottom);
+        var bounds = DisplayBoundsService.GetPhysicalBounds(screen);
+        var noteBounds = DisplayBoundsService.GetNoteCoordinateBounds(screen);
+        var topLeft = DevicePixelsToDips(bounds.Left, bounds.Top);
+        var bottomRight = DevicePixelsToDips(bounds.Right, bounds.Bottom);
         return new ScreenDipRect(
             screen.DeviceName,
             topLeft.X,
             topLeft.Y,
             Math.Max(1, bottomRight.X - topLeft.X),
-            Math.Max(1, bottomRight.Y - topLeft.Y));
+            Math.Max(1, bottomRight.Y - topLeft.Y),
+            noteBounds.Left,
+            noteBounds.Top,
+            Math.Max(1, noteBounds.Width),
+            Math.Max(1, noteBounds.Height));
+    }
+
+    private Rect GetNoteMapBounds(StickyNote note)
+    {
+        return GetNoteMapBounds(note, GetDisplayedNoteWidth(note), GetDisplayedNoteHeight(note));
+    }
+
+    private Rect GetNoteMapBounds(StickyNote note, double width, double height)
+    {
+        var screen = FindSourceScreen(note);
+        if (screen is null)
+        {
+            return new Rect(note.Left, note.Top, width, height);
+        }
+
+        var scaleX = screen.Width / screen.SourceWidth;
+        var scaleY = screen.Height / screen.SourceHeight;
+        return new Rect(
+            screen.Left + (note.Left - screen.SourceLeft) * scaleX,
+            screen.Top + (note.Top - screen.SourceTop) * scaleY,
+            Math.Max(1, width * scaleX),
+            Math.Max(1, height * scaleY));
+    }
+
+    private ScreenDipRect? FindSourceScreen(StickyNote note)
+    {
+        var home = _screenDipRects.FirstOrDefault(s =>
+            string.Equals(s.Name, note.HomeScreenDeviceName, StringComparison.OrdinalIgnoreCase));
+        if (home is not null)
+        {
+            return home;
+        }
+
+        var centerX = note.Left + Math.Max(1, note.Width) / 2.0;
+        var centerY = note.Top + Math.Max(1, note.Height) / 2.0;
+        return _screenDipRects.FirstOrDefault(s =>
+            centerX >= s.SourceLeft && centerX <= s.SourceRight &&
+            centerY >= s.SourceTop && centerY <= s.SourceBottom);
+    }
+
+    private Point MapPositionToNotePosition(double mapLeft, double mapTop, double mapWidth, double mapHeight)
+    {
+        var centerX = mapLeft + mapWidth / 2.0;
+        var centerY = mapTop + mapHeight / 2.0;
+        var screen = _screenDipRects.FirstOrDefault(s =>
+            centerX >= s.Left && centerX <= s.Right && centerY >= s.Top && centerY <= s.Bottom)
+            ?? _screenDipRects.OrderBy(s => DistanceSquaredToRect(centerX, centerY, s)).FirstOrDefault();
+
+        if (screen is null)
+        {
+            return new Point(mapLeft, mapTop);
+        }
+
+        return new Point(
+            screen.SourceLeft + (mapLeft - screen.Left) * screen.SourceWidth / screen.Width,
+            screen.SourceTop + (mapTop - screen.Top) * screen.SourceHeight / screen.Height);
+    }
+
+    private static double DistanceSquaredToRect(double x, double y, ScreenDipRect screen)
+    {
+        var dx = x < screen.Left ? screen.Left - x : x > screen.Right ? x - screen.Right : 0;
+        var dy = y < screen.Top ? screen.Top - y : y > screen.Bottom ? y - screen.Bottom : 0;
+        return dx * dx + dy * dy;
     }
 
     private Point DevicePixelsToDips(double x, double y)
@@ -2336,13 +2432,26 @@ public sealed class NotePaletteWindow : Window
 
     private sealed class ScreenDipRect
     {
-        public ScreenDipRect(string name, double left, double top, double width, double height)
+        public ScreenDipRect(
+            string name,
+            double left,
+            double top,
+            double width,
+            double height,
+            double sourceLeft,
+            double sourceTop,
+            double sourceWidth,
+            double sourceHeight)
         {
             Name = name;
             Left = left;
             Top = top;
             Width = width;
             Height = height;
+            SourceLeft = sourceLeft;
+            SourceTop = sourceTop;
+            SourceWidth = sourceWidth;
+            SourceHeight = sourceHeight;
         }
 
         public string Name { get; }
@@ -2352,17 +2461,32 @@ public sealed class NotePaletteWindow : Window
         public double Height { get; }
         public double Right => Left + Width;
         public double Bottom => Top + Height;
+        public double SourceLeft { get; }
+        public double SourceTop { get; }
+        public double SourceWidth { get; }
+        public double SourceHeight { get; }
+        public double SourceRight => SourceLeft + SourceWidth;
+        public double SourceBottom => SourceTop + SourceHeight;
     }
 
     private sealed class DraggedNoteState
     {
-        public DraggedNoteState(StickyNote note, Border marker, TranslateTransform transform, double startLeft, double startTop)
+        public DraggedNoteState(
+            StickyNote note,
+            Border marker,
+            TranslateTransform transform,
+            double startLeft,
+            double startTop,
+            double mapWidth,
+            double mapHeight)
         {
             Note = note;
             Marker = marker;
             Transform = transform;
             StartLeft = startLeft;
             StartTop = startTop;
+            MapWidth = mapWidth;
+            MapHeight = mapHeight;
         }
 
         public StickyNote Note { get; }
@@ -2370,6 +2494,8 @@ public sealed class NotePaletteWindow : Window
         public TranslateTransform Transform { get; }
         public double StartLeft { get; }
         public double StartTop { get; }
+        public double MapWidth { get; }
+        public double MapHeight { get; }
     }
 
     private NotePaletteItem? GetPaletteItemFromSource(DependencyObject? source)
@@ -2449,7 +2575,61 @@ public sealed class NotePaletteWindow : Window
 
     private static string MakeTitle(StickyNote note)
     {
-        return string.IsNullOrWhiteSpace(note.TitleText) ? UiText.T("(タイトルなし)", "(No title)") : note.TitleText.Trim();
+        var browserTitle = GetBrowserDisplayTitle(note);
+        if (!string.IsNullOrWhiteSpace(browserTitle))
+        {
+            return browserTitle;
+        }
+
+        return string.IsNullOrWhiteSpace(note.TitleText)
+            ? UiText.T("(タイトルなし)", "(No title)")
+            : note.TitleText.Trim();
+    }
+
+    private static string GetBrowserDisplayTitle(StickyNote note)
+    {
+        // Native MvSticky browser cards keep the current page title in NoteBlock.Title.
+        foreach (var block in note.Blocks.Where(x => x.Type == NoteBlockType.Url))
+        {
+            var title = NormalizeBrowserListTitle(block.Title, block.Source);
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                return title;
+            }
+        }
+
+        // A window-capture note can also represent a browser.  In that case LinkUrl is set
+        // and the captured window title is stored in NoteBlock.Title.
+        foreach (var block in note.Blocks.Where(x => x.Type == NoteBlockType.Image && !string.IsNullOrWhiteSpace(x.LinkUrl)))
+        {
+            var title = NormalizeBrowserListTitle(block.Title, block.LinkUrl);
+            if (!string.IsNullOrWhiteSpace(title))
+            {
+                return title;
+            }
+        }
+
+        return string.Empty;
+    }
+
+    private static string NormalizeBrowserListTitle(string? title, string? url)
+    {
+        var candidate = (title ?? string.Empty).Trim();
+        if (!string.IsNullOrWhiteSpace(candidate) &&
+            !Uri.TryCreate(candidate, UriKind.Absolute, out _))
+        {
+            return candidate;
+        }
+
+        var address = (url ?? string.Empty).Trim();
+        if (Uri.TryCreate(address, UriKind.Absolute, out var uri) &&
+            (uri.Scheme.Equals(Uri.UriSchemeHttp, StringComparison.OrdinalIgnoreCase) ||
+             uri.Scheme.Equals(Uri.UriSchemeHttps, StringComparison.OrdinalIgnoreCase)))
+        {
+            return string.IsNullOrWhiteSpace(uri.Host) ? address : uri.Host;
+        }
+
+        return candidate;
     }
 
     private sealed class NotePaletteItem : INotifyPropertyChanged

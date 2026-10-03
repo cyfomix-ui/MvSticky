@@ -1,0 +1,7 @@
+import{describe,it,expect}from'vitest';import{readFileSync}from'node:fs';import{resolve}from'node:path';import pkg from '../package.json';
+const read=(p:string)=>readFileSync(resolve(process.cwd(),p),'utf8');
+describe('v0.7.04 PC thumbnail context menu',()=>{
+ it('routes thumbnail right click to the current media context menu and titlebar right click to note menu',()=>{const s=read('../app/Windows/StickyNoteWindow.cs');expect(s).toContain('_thumbnailImage.PreviewMouseRightButtonUp += OnThumbnailRightButtonUp');expect(s).toContain('timestampGrid.PreviewMouseRightButtonUp += OnTitleBarRightButtonUp');expect(s).toContain('ShowBlockContextMenuWinForms(block)');expect(s).toContain('ShowNoteContextMenuWinForms()')});
+ it('restores normal display before inline audio or video playback from a thumbnail',()=>{const s=read('../app/Windows/StickyNoteWindow.MediaPlayer.cs'),w=read('../app/Windows/StickyNoteWindow.cs');expect(s).toContain('RestoreNormalDisplayForInlineMediaPlayback();');expect(w).toContain('private void RestoreNormalDisplayForInlineMediaPlayback()');expect(w).toContain('_thumbnailImage.Visibility = WpfVisibility.Collapsed')});
+ it('keeps display and normalized assembly versions aligned',()=>{const cs=read('../MvSticky.csproj');expect(cs).toContain(`<Version>${pkg.version}</Version>`);const a=`${pkg.version.split('.').map(Number).join('.')}.0`;expect(cs).toContain(`<AssemblyVersion>${a}</AssemblyVersion>`);expect(cs).toContain(`<FileVersion>${a}</FileVersion>`)})
+});

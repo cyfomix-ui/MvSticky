@@ -16,6 +16,7 @@ public sealed class NoteBlock
     public NoteBlockType Type { get; set; }
     public string Source { get; set; } = string.Empty;
     public string OriginalSource { get; set; } = string.Empty;
+    public string LinkUrl { get; set; } = string.Empty;
     public string Title { get; set; } = string.Empty;
     public string BrowserThumbnailPath { get; set; } = string.Empty;
     public DateTime? BrowserLastRefreshAt { get; set; }
